@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, Dialog
 
 export function MetersTab({
   room, meters, nowMonth, hasReadingThisMonth,
-  meterOpen, setMeterOpen, meterForm, setMeterForm, addMeter,
+  meterOpen, setMeterOpen, meterForm, setMeterForm, addMeter, onMeterMonthChange,
 }) {
   return (
     <>
@@ -22,9 +22,13 @@ export function MetersTab({
           <DialogContent className="bg-white max-w-md">
             <DialogHeader><DialogTitle>Ghi chỉ số điện · 1 lần/tháng</DialogTitle></DialogHeader>
             <div className="space-y-3">
-              <div><Label>Tháng</Label><Input type="month" value={meterForm.billing_month} onChange={(e) => setMeterForm({ ...meterForm, billing_month: e.target.value })} /></div>
+              <div><Label>Tháng</Label><Input type="month" value={meterForm.billing_month} onChange={(e) => onMeterMonthChange(e.target.value)} /></div>
               <div className="grid grid-cols-2 gap-3">
-                <div><Label>Chỉ số đầu kỳ</Label><Input type="number" value={meterForm.previous_reading} onChange={(e) => setMeterForm({ ...meterForm, previous_reading: +e.target.value })} /></div>
+                <div>
+                  <Label>Chỉ số đầu kỳ</Label>
+                  <Input type="number" value={meterForm.previous_reading} onChange={(e) => setMeterForm({ ...meterForm, previous_reading: +e.target.value })} />
+                  <p className="text-[11px] text-slate-500 mt-1">Tự lấy từ chỉ số cuối gần nhất trước tháng này. Có thể sửa nếu số liệu thực tế khác.</p>
+                </div>
                 <div><Label>Chỉ số cuối kỳ</Label><Input type="number" value={meterForm.current_reading} onChange={(e) => setMeterForm({ ...meterForm, current_reading: +e.target.value })} /></div>
               </div>
               <div className="rounded-lg bg-blue-50 p-3 text-sm">
