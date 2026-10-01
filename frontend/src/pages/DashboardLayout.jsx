@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { LayoutDashboard, Building2, Users, FileText, Zap, Receipt, Bell, Settings, LogOut, Menu } from "lucide-react";
+import { LayoutDashboard, Building2, Users, FileText, Zap, Receipt, Bell, Settings, LogOut, Menu, WalletCards } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { Button } from "../components/ui/button";
 import { LumiLogo } from "../components/LumiLogo";
@@ -13,6 +13,7 @@ const NAV = [
   { to: "/app/contracts", label: "Hợp đồng", icon: FileText },
   { to: "/app/meter-readings", label: "Ghi chỉ số điện", icon: Zap },
   { to: "/app/invoices", label: "Hoá đơn", icon: Receipt },
+  { to: "/app/finance", label: "Chi phí & Lợi nhuận", icon: WalletCards },
   { to: "/app/notifications", label: "Thông báo", icon: Bell },
   { to: "/app/settings", label: "Cài đặt", icon: Settings },
 ];
