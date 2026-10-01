@@ -1,0 +1,1385 @@
+from dotenv import load_dotenv
+from pathlib import Path
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+import os
+import logging
+import uuid
+import jwt
+import bcrypt
+from datetime import datetime, timezone, timedelta, date
+from typing import List, Optional, Literal
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr
+
+# ------------------- DB -------------------
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+app = FastAPI(title="LUMI MANAGER API")
+api = APIRouter(prefix="/api")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("lumi")
+
+JWT_SECRET = os.environ["JWT_SECRET"]
+JWT_ALGO = "HS256"
+APP_ENV = os.environ.get("APP_ENV", "development").lower()
+ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").lower() == "true"
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true" if APP_ENV == "production" else "false").lower() == "true"
+
+SCHEMA_VERSION = "v2-2026-02"
+
+# ------------------- Helpers -------------------
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+def today() -> date:
+    return datetime.now(timezone.utc).date()
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+def hash_password(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+def verify_password(pw: str, hashed: str) -> bool:
+    try:
+        return bcrypt.checkpw(pw.encode(), hashed.encode())
+    except Exception:
+        return False
+
+def create_token(user_id: str, email: str, role: str, days: int = 7) -> str:
+    payload = {"sub": user_id, "email": email, "role": role,
+               "exp": datetime.now(timezone.utc) + timedelta(days=days)}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Chưa đăng nhập")
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Token không hợp lệ")
+    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
+    if not user:
+        raise HTTPException(status_code=401, detail="Người dùng không tồn tại")
+    return user
+
+def require_owner(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "owner":
+        raise HTTPException(status_code=403, detail="Chỉ chủ nhà mới được thực hiện")
+    return user
+
+def set_auth_cookies(response: Response, token: str):
+    # Frontend and API are served from the same origin in production.
+    # SameSite=Lax is safer and still works for same-origin authentication.
+    response.set_cookie(
+        key="access_token",
+        value=token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+    )
+
+# ------------------- Models -------------------
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=6)
+    name: str
+    role: Literal["owner", "manager"] = "manager"
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+# Property
+class PropertyIn(BaseModel):
+    name: str
+    address: str
+    note: Optional[str] = ""
+    status: Literal["active", "inactive"] = "active"
+    # Invoice branding + payment info (per-property)
+    invoice_title: Optional[str] = ""
+    invoice_logo_text: Optional[str] = "LUMI STAY"
+    payment_bank_name: Optional[str] = ""
+    payment_account_number: Optional[str] = ""
+    payment_account_holder: Optional[str] = ""
+    payment_transfer_note: Optional[str] = ""
+    payment_qr_image: Optional[str] = ""  # data: URL or absolute URL
+    payment_notes: Optional[str] = ""  # multiline notes shown above payment info
+
+# Room (per workflow: water_price_per_person, service_fee_per_room)
+class RoomIn(BaseModel):
+    property_id: str
+    room_name: str
+    rent_price: float = 3500000
+    electricity_price_per_kwh: float = 3500
+    water_price_per_person: float = 100000
+    service_fee_per_room: float = 100000
+    status: Literal["available", "occupied", "maintenance", "inactive"] = "available"
+    note: Optional[str] = ""
+
+# Tenant - belongs to a room
+class TenantIn(BaseModel):
+    room_id: Optional[str] = None
+    full_name: str
+    phone: Optional[str] = ""
+    identity_number: Optional[str] = ""
+    birth_date: Optional[str] = ""
+    permanent_address: Optional[str] = ""
+    move_in_date: Optional[str] = ""
+    move_out_date: Optional[str] = ""
+    status: Literal["staying", "left"] = "staying"
+
+# Contract - multiple tenants
+class ContractIn(BaseModel):
+    room_id: str
+    contract_code: Optional[str] = ""
+    tenant_ids: List[str] = []
+    start_date: str
+    end_date: str
+    deposit_amount: float = 0
+    rent_price: float = 0
+    note: Optional[str] = ""
+
+class ContractRenewIn(BaseModel):
+    new_end_date: str
+    new_rent_price: Optional[float] = None
+
+# Meter reading
+class MeterReadingIn(BaseModel):
+    room_id: str
+    billing_month: str  # "2026-02"
+    previous_reading: float
+    current_reading: float
+    unit_price: Optional[float] = None  # fallback to room price if None
+
+# Invoice
+class InvoiceGenerateIn(BaseModel):
+    room_id: str
+    billing_month: str
+    extra_amount: float = 0
+    discount_amount: float = 0
+    note: Optional[str] = ""
+
+class InvoiceStatusIn(BaseModel):
+    status: Literal["draft", "issued", "paid", "overdue", "cancelled"]
+
+# Property operating expenses / monthly profit
+ExpenseCategory = Literal[
+    "electricity", "water", "wifi", "repair", "rent",
+    "cleaning", "salary", "tax", "other"
+]
+
+class PropertyExpenseIn(BaseModel):
+    billing_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    category: ExpenseCategory
+    amount: float = Field(ge=0)
+    description: Optional[str] = ""
+    expense_date: Optional[str] = ""
+
+# ------------------- Business helpers -------------------
+async def compute_contract_status(c: dict) -> dict:
+    """Add computed fields (days_remaining, display_status) to contract."""
+    try:
+        end = datetime.strptime(c["end_date"], "%Y-%m-%d").date()
+        days = (end - today()).days
+    except Exception:
+        days = None
+    c["days_remaining"] = days
+    base = c.get("status", "active")
+    if base == "active" and days is not None:
+        if days < 0:
+            c["display_status"] = "expired"
+        elif days <= 30:
+            c["display_status"] = "expiring_soon"
+        else:
+            c["display_status"] = "active"
+    else:
+        c["display_status"] = base
+    return c
+
+async def active_tenant_count(room_id: str) -> int:
+    return await db.tenants.count_documents({"room_id": room_id, "status": "staying"})
+
+async def active_contract_for_room(room_id: str) -> Optional[dict]:
+    return await db.contracts.find_one(
+        {"room_id": room_id, "status": {"$in": ["active"]}},
+        {"_id": 0}
+    )
+
+# ------------------- Auth -------------------
+@api.post("/auth/register")
+async def register(data: RegisterIn, response: Response):
+    if not ALLOW_PUBLIC_REGISTRATION:
+        raise HTTPException(status_code=403, detail="Đăng ký công khai đang tắt. Vui lòng liên hệ chủ hệ thống.")
+    email = data.email.lower()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "Email đã tồn tại")
+    user = {"id": new_id(), "email": email, "name": data.name, "role": data.role,
+            "password_hash": hash_password(data.password), "created_at": now_iso()}
+    await db.users.insert_one(user)
+    token = create_token(user["id"], user["email"], user["role"])
+    set_auth_cookies(response, token)
+    return {"user": {k: v for k, v in user.items() if k != "password_hash"}, "token": token}
+
+@api.post("/auth/login")
+async def login(data: LoginIn, response: Response):
+    email = data.email.lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(401, "Email hoặc mật khẩu không đúng")
+    token = create_token(user["id"], user["email"], user["role"])
+    set_auth_cookies(response, token)
+    user.pop("_id", None); user.pop("password_hash", None)
+    return {"user": user, "token": token}
+
+@api.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    return {"ok": True}
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return user
+
+# ------------------- Properties -------------------
+@api.get("/properties")
+async def list_properties(user: dict = Depends(get_current_user)):
+    props = await db.properties.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    # add room counts
+    for p in props:
+        p["rooms_total"] = await db.rooms.count_documents({"property_id": p["id"]})
+        p["rooms_occupied"] = await db.rooms.count_documents({"property_id": p["id"], "status": "occupied"})
+        p["rooms_available"] = await db.rooms.count_documents({"property_id": p["id"], "status": "available"})
+    return props
+
+@api.post("/properties")
+async def create_property(data: PropertyIn, user: dict = Depends(require_owner)):
+    doc = {"id": new_id(), "created_at": now_iso(), **data.model_dump()}
+    await db.properties.insert_one(doc)
+    doc.pop("_id", None); return doc
+
+@api.put("/properties/{pid}")
+async def update_property(pid: str, data: PropertyIn, user: dict = Depends(require_owner)):
+    await db.properties.update_one({"id": pid}, {"$set": data.model_dump()})
+    return await db.properties.find_one({"id": pid}, {"_id": 0})
+
+@api.delete("/properties/{pid}")
+async def archive_property(pid: str, user: dict = Depends(require_owner)):
+    """Soft archive: if has rooms/contracts/invoices → set inactive."""
+    has_rooms = await db.rooms.count_documents({"property_id": pid}) > 0
+    if has_rooms:
+        await db.properties.update_one({"id": pid}, {"$set": {"status": "inactive"}})
+        return {"ok": True, "archived": True}
+    await db.properties.delete_one({"id": pid})
+    return {"ok": True, "archived": False}
+
+# ------------------- Rooms -------------------
+@api.get("/properties/{pid}/rooms")
+async def list_rooms_of_property(pid: str, user: dict = Depends(get_current_user)):
+    rooms = await db.rooms.find({"property_id": pid}, {"_id": 0}).sort("room_name", 1).to_list(500)
+    for r in rooms:
+        r["active_tenants_count"] = await active_tenant_count(r["id"])
+    return rooms
+
+@api.get("/rooms")
+async def list_rooms(property_id: Optional[str] = None, user: dict = Depends(get_current_user)):
+    filt = {"property_id": property_id} if property_id else {}
+    rooms = await db.rooms.find(filt, {"_id": 0}).sort("room_name", 1).to_list(1000)
+    for r in rooms:
+        r["active_tenants_count"] = await active_tenant_count(r["id"])
+    return rooms
+
+@api.post("/properties/{pid}/rooms")
+async def create_room(pid: str, data: RoomIn, user: dict = Depends(get_current_user)):
+    d = data.model_dump(); d["property_id"] = pid
+    doc = {"id": new_id(), "created_at": now_iso(), **d}
+    await db.rooms.insert_one(doc)
+    doc.pop("_id", None); return doc
+
+@api.put("/rooms/{rid}")
+async def update_room(rid: str, data: RoomIn, user: dict = Depends(get_current_user)):
+    await db.rooms.update_one({"id": rid}, {"$set": data.model_dump()})
+    return await db.rooms.find_one({"id": rid}, {"_id": 0})
+
+@api.delete("/rooms/{rid}")
+async def archive_room(rid: str, user: dict = Depends(require_owner)):
+    has_contract = await db.contracts.count_documents({"room_id": rid}) > 0
+    has_invoice = await db.invoices.count_documents({"room_id": rid}) > 0
+    if has_contract or has_invoice:
+        await db.rooms.update_one({"id": rid}, {"$set": {"status": "inactive"}})
+        return {"ok": True, "archived": True}
+    await db.rooms.delete_one({"id": rid})
+    return {"ok": True, "archived": False}
+
+# ------------------- Tenants -------------------
+@api.get("/tenants")
+async def list_tenants(user: dict = Depends(get_current_user)):
+    return await db.tenants.find({}, {"_id": 0}).sort("created_at", -1).to_list(2000)
+
+@api.get("/rooms/{rid}/tenants")
+async def list_tenants_of_room(rid: str, user: dict = Depends(get_current_user)):
+    return await db.tenants.find({"room_id": rid}, {"_id": 0}).sort("move_in_date", -1).to_list(500)
+
+@api.post("/tenants")
+async def create_tenant(data: TenantIn, user: dict = Depends(get_current_user)):
+    doc = {"id": new_id(), "created_at": now_iso(), **data.model_dump()}
+    if not doc.get("move_in_date"):
+        doc["move_in_date"] = today().isoformat()
+    await db.tenants.insert_one(doc)
+    doc.pop("_id", None); return doc
+
+@api.put("/tenants/{tid}")
+async def update_tenant(tid: str, data: TenantIn, user: dict = Depends(get_current_user)):
+    await db.tenants.update_one({"id": tid}, {"$set": data.model_dump()})
+    return await db.tenants.find_one({"id": tid}, {"_id": 0})
+
+@api.post("/tenants/{tid}/move-out")
+async def move_out(tid: str, user: dict = Depends(get_current_user)):
+    await db.tenants.update_one({"id": tid}, {"$set": {
+        "status": "left", "move_out_date": today().isoformat()
+    }})
+    return await db.tenants.find_one({"id": tid}, {"_id": 0})
+
+@api.delete("/tenants/{tid}")
+async def archive_tenant(tid: str, user: dict = Depends(require_owner)):
+    """Nếu đã từng ở (có contract) → chỉ đổi trạng thái."""
+    t = await db.tenants.find_one({"id": tid})
+    if not t:
+        return {"ok": True}
+    in_contract = await db.contracts.count_documents({"tenant_ids": tid}) > 0
+    if in_contract:
+        await db.tenants.update_one({"id": tid}, {"$set": {
+            "status": "left", "move_out_date": today().isoformat()
+        }})
+        return {"ok": True, "archived": True}
+    await db.tenants.delete_one({"id": tid})
+    return {"ok": True, "archived": False}
+
+# ------------------- Contracts -------------------
+@api.get("/contracts")
+async def list_contracts(user: dict = Depends(get_current_user)):
+    contracts = await db.contracts.find({}, {"_id": 0}).sort("created_at", -1).to_list(2000)
+    out = []
+    for c in contracts:
+        c = await compute_contract_status(c)
+        out.append(c)
+    return out
+
+@api.post("/contracts")
+async def create_contract(data: ContractIn, user: dict = Depends(get_current_user)):
+    # Check: 1 room should only have 1 active contract
+    existing = await db.contracts.find_one({"room_id": data.room_id, "status": "active"})
+    if existing:
+        raise HTTPException(400, "Phòng này đã có hợp đồng còn hiệu lực. Hãy kết thúc hợp đồng cũ trước.")
+    code = data.contract_code or f"HD-{int(datetime.now().timestamp())}"
+    doc = {"id": new_id(), "created_at": now_iso(), "status": "active",
+           **data.model_dump(), "contract_code": code}
+    await db.contracts.insert_one(doc)
+    # Mark room occupied + link tenants
+    await db.rooms.update_one({"id": data.room_id}, {"$set": {"status": "occupied"}})
+    if data.tenant_ids:
+        await db.tenants.update_many(
+            {"id": {"$in": data.tenant_ids}},
+            {"$set": {"room_id": data.room_id, "status": "staying"}}
+        )
+    doc.pop("_id", None); return doc
+
+@api.put("/contracts/{cid}")
+async def update_contract(cid: str, data: ContractIn, user: dict = Depends(get_current_user)):
+    c = await db.contracts.find_one({"id": cid})
+    if not c:
+        raise HTTPException(404, "Không tìm thấy hợp đồng")
+    await db.contracts.update_one({"id": cid}, {"$set": data.model_dump()})
+    if data.tenant_ids:
+        await db.tenants.update_many(
+            {"id": {"$in": data.tenant_ids}},
+            {"$set": {"room_id": data.room_id, "status": "staying"}}
+        )
+    doc = await db.contracts.find_one({"id": cid}, {"_id": 0})
+    return await compute_contract_status(doc)
+
+@api.post("/contracts/{cid}/renew")
+async def renew_contract(cid: str, data: ContractRenewIn, user: dict = Depends(get_current_user)):
+    patch = {"end_date": data.new_end_date, "status": "active"}
+    if data.new_rent_price is not None:
+        patch["rent_price"] = data.new_rent_price
+    await db.contracts.update_one({"id": cid}, {"$set": patch})
+    doc = await db.contracts.find_one({"id": cid}, {"_id": 0})
+    return await compute_contract_status(doc)
+
+@api.post("/contracts/{cid}/terminate")
+async def terminate_contract(cid: str, user: dict = Depends(get_current_user)):
+    c = await db.contracts.find_one({"id": cid})
+    if not c:
+        raise HTTPException(404, "Không tìm thấy hợp đồng")
+    await db.contracts.update_one({"id": cid}, {"$set": {
+        "status": "terminated", "terminated_at": now_iso()
+    }})
+    # Return room to available & move out linked tenants
+    await db.rooms.update_one({"id": c["room_id"]}, {"$set": {"status": "available"}})
+    for tid in c.get("tenant_ids", []):
+        await db.tenants.update_one({"id": tid}, {"$set": {
+            "status": "left", "move_out_date": today().isoformat()
+        }})
+    return {"ok": True}
+
+@api.post("/contracts/check-expiring")
+async def check_expiring(user: dict = Depends(get_current_user)):
+    """Chạy thủ công (hoặc cron) để sinh thông báo cho các hợp đồng còn <=30 ngày."""
+    contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
+    created = 0
+    for c in contracts:
+        c2 = await compute_contract_status(c)
+        if c2["display_status"] == "expiring_soon":
+            # dedupe: skip if a notification for this contract exists in last 24h
+            existing = await db.notifications.find_one({
+                "reference_id": c["id"],
+                "type": "contract_expiring",
+            })
+            if existing:
+                continue
+            room = await db.rooms.find_one({"id": c["room_id"]})
+            await db.notifications.insert_one({
+                "id": new_id(), "created_at": now_iso(),
+                "type": "contract_expiring", "reference_id": c["id"],
+                "title": "Hợp đồng sắp hết hạn",
+                "message": f"Hợp đồng {c.get('contract_code','')} phòng {room.get('room_name') if room else ''} còn {c2['days_remaining']} ngày sẽ hết hạn.",
+                "kind": "warning", "read": False,
+            })
+            created += 1
+    return {"created": created}
+
+# ------------------- Meter Readings -------------------
+@api.get("/rooms/{rid}/meter-readings")
+async def list_meter_readings(rid: str, user: dict = Depends(get_current_user)):
+    return await db.meter_readings.find({"room_id": rid}, {"_id": 0}).sort("billing_month", -1).to_list(500)
+
+@api.get("/meter-readings")
+async def list_all_meters(billing_month: Optional[str] = None, user: dict = Depends(get_current_user)):
+    filt = {"billing_month": billing_month} if billing_month else {}
+    return await db.meter_readings.find(filt, {"_id": 0}).sort("billing_month", -1).to_list(2000)
+
+@api.post("/rooms/{rid}/meter-readings")
+async def create_meter_reading(rid: str, data: MeterReadingIn, user: dict = Depends(get_current_user)):
+    if data.current_reading < data.previous_reading:
+        raise HTTPException(400, "Chỉ số cuối kỳ phải >= chỉ số đầu kỳ")
+    existing = await db.meter_readings.find_one({"room_id": rid, "billing_month": data.billing_month})
+    if existing:
+        raise HTTPException(400, "Đã có bản ghi điện cho phòng này trong tháng")
+    room = await db.rooms.find_one({"id": rid})
+    unit = data.unit_price if data.unit_price is not None else room.get("electricity_price_per_kwh", 3500)
+    consumed = data.current_reading - data.previous_reading
+    doc = {
+        "id": new_id(), "created_at": now_iso(), "room_id": rid,
+        "billing_month": data.billing_month,
+        "previous_reading": data.previous_reading,
+        "current_reading": data.current_reading,
+        "consumed_kwh": consumed,
+        "unit_price": unit,
+        "amount": consumed * unit,
+    }
+    await db.meter_readings.insert_one(doc)
+    doc.pop("_id", None); return doc
+
+@api.put("/meter-readings/{mid}")
+async def update_meter_reading(mid: str, data: MeterReadingIn, user: dict = Depends(get_current_user)):
+    if data.current_reading < data.previous_reading:
+        raise HTTPException(400, "Chỉ số cuối kỳ phải >= chỉ số đầu kỳ")
+
+    existing = await db.meter_readings.find_one({"id": mid})
+    if not existing:
+        raise HTTPException(404, "Không tìm thấy bản ghi điện")
+
+    room = await db.rooms.find_one({"id": data.room_id})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+
+    unit = data.unit_price if data.unit_price is not None else room.get("electricity_price_per_kwh", 3500)
+    consumed = data.current_reading - data.previous_reading
+    patch = {**data.model_dump(), "consumed_kwh": consumed, "unit_price": unit, "amount": consumed * unit}
+    await db.meter_readings.update_one({"id": mid}, {"$set": patch})
+
+    # Nếu sửa chỉ số cuối của một tháng, tự đồng bộ chỉ số đầu của tháng kế tiếp
+    # CHỈ khi tháng kế tiếp vẫn đang dùng đúng chỉ số cuối cũ. Nếu người dùng đã
+    # chỉnh tay chỉ số đầu tháng kế tiếp, hệ thống tôn trọng giá trị đó và không ghi đè.
+    old_current = existing.get("current_reading")
+    if old_current is not None and data.current_reading != old_current:
+        next_meter = await db.meter_readings.find_one(
+            {
+                "room_id": data.room_id,
+                "billing_month": {"$gt": data.billing_month},
+            },
+            sort=[("billing_month", 1)],
+        )
+        if next_meter is not None:
+            next_previous = next_meter.get("previous_reading")
+            if next_previous is not None and abs(float(next_previous) - float(old_current)) < 1e-9:
+                next_current = float(next_meter.get("current_reading", 0))
+                new_previous = float(data.current_reading)
+                if next_current >= new_previous:
+                    next_consumed = next_current - new_previous
+                    next_unit = float(next_meter.get("unit_price", 0))
+                    await db.meter_readings.update_one(
+                        {"id": next_meter["id"]},
+                        {"$set": {
+                            "previous_reading": new_previous,
+                            "consumed_kwh": next_consumed,
+                            "amount": next_consumed * next_unit,
+                        }},
+                    )
+
+    return await db.meter_readings.find_one({"id": mid}, {"_id": 0})
+
+@api.delete("/meter-readings/{mid}")
+async def delete_meter_reading(mid: str, user: dict = Depends(require_owner)):
+    await db.meter_readings.delete_one({"id": mid})
+    return {"ok": True}
+
+# ------------------- Invoices -------------------
+@api.get("/invoices")
+async def list_invoices(user: dict = Depends(get_current_user)):
+    return await db.invoices.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)
+
+@api.get("/invoices/{iid}")
+async def get_invoice(iid: str, user: dict = Depends(get_current_user)):
+    doc = await db.invoices.find_one({"id": iid}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Không tìm thấy hoá đơn")
+    return doc
+
+@api.get("/invoices-preview")
+async def preview_invoice(room_id: str, billing_month: str, extra_amount: float = 0,
+                         discount_amount: float = 0, user: dict = Depends(get_current_user)):
+    """Preview tổng tiền theo đúng công thức: thuê + điện + (nước = số khách × giá/người) + DV + phụ phí − giảm."""
+    room = await db.rooms.find_one({"id": room_id}, {"_id": 0})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    meter = await db.meter_readings.find_one({"room_id": room_id, "billing_month": billing_month})
+    tenants_count = await active_tenant_count(room_id)
+    contract = await active_contract_for_room(room_id)
+    room_rent = contract.get("rent_price") if contract else room.get("rent_price", 0)
+    water_price = room.get("water_price_per_person", 0)
+    water_amount = tenants_count * water_price
+    electricity_amount = meter["amount"] if meter else 0
+    service_amount = room.get("service_fee_per_room", 0)
+    subtotal = room_rent + electricity_amount + water_amount + service_amount
+    auto_disc, auto_ext, applied = await compute_room_promotions(room_id, billing_month, subtotal)
+    final_extra = extra_amount + auto_ext
+    final_disc = discount_amount + auto_disc
+    total = subtotal + final_extra - final_disc
+    dup = await db.invoices.find_one({"room_id": room_id, "billing_month": billing_month,
+                                     "status": {"$ne": "cancelled"}})
+    return {
+        "room_rent": room_rent, "service_amount": service_amount,
+        "water_price_per_person": water_price, "tenants_count": tenants_count,
+        "water_amount": water_amount,
+        "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
+        "electricity_unit_price": meter["unit_price"] if meter else room.get("electricity_price_per_kwh", 0),
+        "electricity_amount": electricity_amount,
+        "has_meter_reading": bool(meter),
+        "extra_amount": final_extra, "discount_amount": final_disc,
+        "manual_extra": extra_amount, "manual_discount": discount_amount,
+        "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
+        "applied_promotions": applied,
+        "total_amount": total,
+        "has_existing_invoice": bool(dup),
+    }
+
+@api.post("/invoices/generate")
+async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_current_user)):
+    """Tạo hoá đơn tháng cho phòng dựa trên meter reading + số khách đang ở."""
+    room = await db.rooms.find_one({"id": data.room_id})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    # Dedupe: 1 phòng — 1 hoá đơn / tháng
+    dup = await db.invoices.find_one({"room_id": data.room_id, "billing_month": data.billing_month,
+                                     "status": {"$ne": "cancelled"}})
+    if dup:
+        raise HTTPException(400, "Đã có hoá đơn cho phòng trong tháng này")
+    meter = await db.meter_readings.find_one({"room_id": data.room_id, "billing_month": data.billing_month})
+    electricity_amount = meter["amount"] if meter else 0
+    tenants_count = await active_tenant_count(data.room_id)
+    water_amount = tenants_count * room.get("water_price_per_person", 0)
+    service_amount = room.get("service_fee_per_room", 0)
+    room_rent = room.get("rent_price", 0)
+    # Try use rent from active contract if any
+    contract = await active_contract_for_room(data.room_id)
+    if contract:
+        room_rent = contract.get("rent_price", room_rent)
+    subtotal = room_rent + electricity_amount + water_amount + service_amount
+    auto_disc, auto_ext, applied = await compute_room_promotions(data.room_id, data.billing_month, subtotal)
+    final_extra = data.extra_amount + auto_ext
+    final_disc = data.discount_amount + auto_disc
+    total = subtotal + final_extra - final_disc
+    doc = {
+        "id": new_id(), "created_at": now_iso(),
+        "room_id": data.room_id, "contract_id": contract["id"] if contract else None,
+        "billing_month": data.billing_month,
+        "room_rent": room_rent,
+        "electricity_amount": electricity_amount,
+        "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
+        "water_amount": water_amount,
+        "tenants_count": tenants_count,
+        "service_amount": service_amount,
+        "extra_amount": final_extra,
+        "discount_amount": final_disc,
+        "manual_extra": data.extra_amount,
+        "manual_discount": data.discount_amount,
+        "auto_promo_extra": auto_ext,
+        "auto_promo_discount": auto_disc,
+        "applied_promotions": applied,
+        "total_amount": total,
+        "status": "draft",
+        "note": data.note,
+        "issued_at": None, "paid_at": None,
+    }
+    await db.invoices.insert_one(doc)
+    doc.pop("_id", None); return doc
+
+@api.put("/invoices/{iid}/status")
+async def update_invoice_status(iid: str, data: InvoiceStatusIn, user: dict = Depends(get_current_user)):
+    inv = await db.invoices.find_one({"id": iid})
+    if not inv:
+        raise HTTPException(404, "Không tìm thấy hoá đơn")
+    if inv.get("status") == "paid" and data.status not in ("paid", "cancelled"):
+        raise HTTPException(400, "Hoá đơn đã thanh toán không thể sửa trạng thái")
+    patch = {"status": data.status}
+    if data.status == "issued" and not inv.get("issued_at"):
+        patch["issued_at"] = now_iso()
+    if data.status == "paid":
+        patch["paid_at"] = now_iso()
+    await db.invoices.update_one({"id": iid}, {"$set": patch})
+    return await db.invoices.find_one({"id": iid}, {"_id": 0})
+
+@api.delete("/invoices/{iid}")
+async def cancel_invoice(iid: str, user: dict = Depends(require_owner)):
+    inv = await db.invoices.find_one({"id": iid})
+    if not inv:
+        return {"ok": True}
+    if inv.get("status") == "paid":
+        raise HTTPException(400, "Hoá đơn đã thanh toán, chỉ có thể huỷ, không xoá được")
+    await db.invoices.update_one({"id": iid}, {"$set": {"status": "cancelled"}})
+    return {"ok": True, "cancelled": True}
+
+# ------------------- Property expenses & profitability -------------------
+@api.get("/property-expenses")
+async def list_property_expenses(
+    property_id: Optional[str] = None,
+    billing_month: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    filt = {}
+    if property_id:
+        filt["property_id"] = property_id
+    if billing_month:
+        filt["billing_month"] = billing_month
+    return await db.property_expenses.find(filt, {"_id": 0}).sort([("billing_month", -1), ("expense_date", -1), ("created_at", -1)]).to_list(5000)
+
+
+@api.post("/properties/{pid}/expenses")
+async def create_property_expense(pid: str, data: PropertyExpenseIn, user: dict = Depends(get_current_user)):
+    prop = await db.properties.find_one({"id": pid}, {"_id": 0})
+    if not prop:
+        raise HTTPException(404, "Không tìm thấy căn hộ / nhà trọ")
+    doc = {
+        "id": new_id(),
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "property_id": pid,
+        "created_by": user.get("id"),
+        **data.model_dump(),
+    }
+    if not doc.get("expense_date"):
+        doc["expense_date"] = today().isoformat()
+    await db.property_expenses.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.put("/property-expenses/{eid}")
+async def update_property_expense(eid: str, data: PropertyExpenseIn, user: dict = Depends(get_current_user)):
+    old = await db.property_expenses.find_one({"id": eid})
+    if not old:
+        raise HTTPException(404, "Không tìm thấy khoản chi")
+    patch = {**data.model_dump(), "updated_at": now_iso(), "updated_by": user.get("id")}
+    if not patch.get("expense_date"):
+        patch["expense_date"] = old.get("expense_date") or today().isoformat()
+    await db.property_expenses.update_one({"id": eid}, {"$set": patch})
+    return await db.property_expenses.find_one({"id": eid}, {"_id": 0})
+
+
+@api.delete("/property-expenses/{eid}")
+async def delete_property_expense(eid: str, user: dict = Depends(get_current_user)):
+    result = await db.property_expenses.delete_one({"id": eid})
+    if result.deleted_count == 0:
+        raise HTTPException(404, "Không tìm thấy khoản chi")
+    return {"ok": True}
+
+
+@api.get("/finance/monthly")
+async def monthly_property_finance(billing_month: str, user: dict = Depends(get_current_user)):
+    """Monthly income/expense/profit by property.
+
+    billed_revenue: all non-cancelled invoices for the billing month.
+    paid_revenue: invoices marked paid.
+    operating_profit: billed_revenue - recorded property expenses.
+    cash_profit: paid_revenue - recorded property expenses.
+    """
+    props = await db.properties.find({}, {"_id": 0}).sort("name", 1).to_list(500)
+    rooms = await db.rooms.find({}, {"_id": 0, "id": 1, "property_id": 1}).to_list(5000)
+    room_to_property = {r["id"]: r.get("property_id") for r in rooms}
+
+    invoices = await db.invoices.find(
+        {"billing_month": billing_month, "status": {"$ne": "cancelled"}},
+        {"_id": 0, "room_id": 1, "total_amount": 1, "status": 1},
+    ).to_list(10000)
+    expenses = await db.property_expenses.find(
+        {"billing_month": billing_month}, {"_id": 0}
+    ).to_list(10000)
+
+    invoice_stats = {}
+    for inv in invoices:
+        pid = room_to_property.get(inv.get("room_id"))
+        if not pid:
+            continue
+        stat = invoice_stats.setdefault(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
+        amount = float(inv.get("total_amount") or 0)
+        stat["billed"] += amount
+        stat["invoice_count"] += 1
+        if inv.get("status") == "paid":
+            stat["paid"] += amount
+            stat["paid_count"] += 1
+
+    expense_stats = {}
+    for exp in expenses:
+        pid = exp.get("property_id")
+        stat = expense_stats.setdefault(pid, {"total": 0.0, "count": 0, "by_category": {}})
+        amount = float(exp.get("amount") or 0)
+        stat["total"] += amount
+        stat["count"] += 1
+        category = exp.get("category") or "other"
+        stat["by_category"][category] = stat["by_category"].get(category, 0.0) + amount
+
+    rows = []
+    for prop in props:
+        pid = prop["id"]
+        inv = invoice_stats.get(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
+        exp = expense_stats.get(pid, {"total": 0.0, "count": 0, "by_category": {}})
+        billed = inv["billed"]
+        paid = inv["paid"]
+        total_expense = exp["total"]
+        rows.append({
+            "property_id": pid,
+            "property_name": prop.get("name", ""),
+            "property_address": prop.get("address", ""),
+            "billing_month": billing_month,
+            "billed_revenue": billed,
+            "paid_revenue": paid,
+            "unpaid_revenue": max(0.0, billed - paid),
+            "invoice_count": inv["invoice_count"],
+            "paid_invoice_count": inv["paid_count"],
+            "total_expense": total_expense,
+            "expense_count": exp["count"],
+            "expense_by_category": exp["by_category"],
+            "operating_profit": billed - total_expense,
+            "cash_profit": paid - total_expense,
+        })
+
+    totals = {
+        "billed_revenue": sum(r["billed_revenue"] for r in rows),
+        "paid_revenue": sum(r["paid_revenue"] for r in rows),
+        "unpaid_revenue": sum(r["unpaid_revenue"] for r in rows),
+        "total_expense": sum(r["total_expense"] for r in rows),
+        "operating_profit": sum(r["operating_profit"] for r in rows),
+        "cash_profit": sum(r["cash_profit"] for r in rows),
+    }
+    return {"billing_month": billing_month, "properties": rows, "totals": totals}
+
+
+# ------------------- Notifications -------------------
+@api.get("/notifications")
+async def list_notifications(user: dict = Depends(get_current_user)):
+    return await db.notifications.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+
+@api.post("/notifications/{nid}/read")
+async def mark_read(nid: str, user: dict = Depends(get_current_user)):
+    await db.notifications.update_one({"id": nid}, {"$set": {"read": True}})
+    return {"ok": True}
+
+# Promotion/Discount per room
+class PromotionIn(BaseModel):
+    room_id: Optional[str] = None
+    name: str
+    kind: Literal["discount", "extra"] = "discount"
+    value_type: Literal["fixed", "percent"] = "fixed"
+    amount: float
+    start_date: str
+    end_date: str
+    note: Optional[str] = ""
+
+# Payment override — per property per month
+class PaymentOverrideIn(BaseModel):
+    billing_month: str  # "2026-10"
+    payment_bank_name: Optional[str] = ""
+    payment_account_number: Optional[str] = ""
+    payment_account_holder: Optional[str] = ""
+    payment_transfer_note: Optional[str] = ""
+    payment_qr_image: Optional[str] = ""
+    payment_notes: Optional[str] = ""
+    invoice_title: Optional[str] = ""
+
+# ------------------- Payment overrides (per property per month) -------------------
+@api.get("/properties/{pid}/payment-overrides")
+async def list_overrides(pid: str, user: dict = Depends(get_current_user)):
+    return await db.payment_overrides.find({"property_id": pid}, {"_id": 0}).sort("billing_month", -1).to_list(500)
+
+@api.post("/properties/{pid}/payment-overrides")
+async def upsert_override(pid: str, data: PaymentOverrideIn, user: dict = Depends(get_current_user)):
+    doc = {"property_id": pid, "updated_at": now_iso(), **data.model_dump()}
+    await db.payment_overrides.update_one(
+        {"property_id": pid, "billing_month": data.billing_month},
+        {"$set": doc, "$setOnInsert": {"id": new_id(), "created_at": now_iso()}},
+        upsert=True,
+    )
+    return await db.payment_overrides.find_one(
+        {"property_id": pid, "billing_month": data.billing_month}, {"_id": 0}
+    )
+
+@api.delete("/properties/{pid}/payment-overrides/{month}")
+async def delete_override(pid: str, month: str, user: dict = Depends(get_current_user)):
+    await db.payment_overrides.delete_one({"property_id": pid, "billing_month": month})
+    return {"ok": True}
+
+@api.get("/invoices/{iid}/payment-info")
+async def invoice_payment_info(iid: str, user: dict = Depends(get_current_user)):
+    """Trả về thông tin thanh toán hiệu lực cho hoá đơn (ưu tiên override theo tháng)."""
+    inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
+    if not inv:
+        raise HTTPException(404, "Không tìm thấy hoá đơn")
+    room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    prop = await db.properties.find_one({"id": room["property_id"]}, {"_id": 0}) or {}
+    ov = await db.payment_overrides.find_one(
+        {"property_id": prop.get("id"), "billing_month": inv["billing_month"]}, {"_id": 0}
+    ) or {}
+    def pick(k, default=""):
+        v = ov.get(k)
+        if v: return v
+        return prop.get(k) or default
+    return {
+        "invoice_title": pick("invoice_title") or f"HÓA ĐƠN TIỀN NHÀ {prop.get('address', '')}",
+        "invoice_logo_text": prop.get("invoice_logo_text") or "LUMI STAY",
+        "payment_bank_name": pick("payment_bank_name"),
+        "payment_account_number": pick("payment_account_number"),
+        "payment_account_holder": pick("payment_account_holder"),
+        "payment_transfer_note": pick("payment_transfer_note"),
+        "payment_qr_image": pick("payment_qr_image"),
+        "payment_notes": pick("payment_notes"),
+        "has_override": bool(ov),
+    }
+
+# ------------------- Promotions (per room, auto-apply by date range) -------------------
+def _month_bounds(ym: str):
+    y, m = map(int, ym.split("-"))
+    first = date(y, m, 1)
+    last = date(y, 12, 31) if m == 12 else date(y, m + 1, 1) - timedelta(days=1)
+    return first.isoformat(), last.isoformat()
+
+async def compute_room_promotions(room_id: str, billing_month: str, subtotal: float):
+    """Trả về (auto_discount, auto_extra, applied_list) cho tháng billing_month."""
+    first, last = _month_bounds(billing_month)
+    promos = await db.promotions.find({"room_id": room_id}, {"_id": 0}).to_list(500)
+    disc_total = 0.0; ext_total = 0.0; applied = []
+    for p in promos:
+        sd, ed = p.get("start_date"), p.get("end_date")
+        if not sd or not ed: continue
+        # overlap: not (ed < first OR sd > last)
+        if ed < first or sd > last: continue
+        if p.get("value_type") == "percent":
+            amt = round(subtotal * (p.get("amount", 0) / 100.0))
+        else:
+            amt = p.get("amount", 0)
+        rec = {"promotion_id": p["id"], "name": p["name"], "kind": p["kind"],
+               "value_type": p["value_type"], "amount": amt,
+               "start_date": sd, "end_date": ed}
+        if p["kind"] == "discount":
+            disc_total += amt
+        else:
+            ext_total += amt
+        applied.append(rec)
+    return disc_total, ext_total, applied
+
+@api.get("/rooms/{rid}/promotions")
+async def list_promotions(rid: str, user: dict = Depends(get_current_user)):
+    return await db.promotions.find({"room_id": rid}, {"_id": 0}).sort("created_at", -1).to_list(500)
+
+@api.post("/rooms/{rid}/promotions")
+async def create_promotion(rid: str, data: PromotionIn, user: dict = Depends(get_current_user)):
+    d = data.model_dump(); d["room_id"] = rid
+    doc = {"id": new_id(), "created_at": now_iso(), **d}
+    await db.promotions.insert_one(doc)
+    doc.pop("_id", None); return doc
+
+@api.put("/promotions/{pid}")
+async def update_promotion(pid: str, data: PromotionIn, user: dict = Depends(get_current_user)):
+    await db.promotions.update_one({"id": pid}, {"$set": data.model_dump()})
+    return await db.promotions.find_one({"id": pid}, {"_id": 0})
+
+@api.delete("/promotions/{pid}")
+async def delete_promotion(pid: str, user: dict = Depends(get_current_user)):
+    await db.promotions.delete_one({"id": pid})
+    return {"ok": True}
+
+# ------------------- Users (settings) -------------------
+@api.get("/users")
+async def list_users(user: dict = Depends(require_owner)):
+    return await db.users.find({}, {"_id": 0, "password_hash": 0}).to_list(500)
+
+@api.put("/users/{uid}/role")
+async def update_role(uid: str, body: dict, user: dict = Depends(require_owner)):
+    role = body.get("role")
+    if role not in ("owner", "manager"):
+        raise HTTPException(400, "Role không hợp lệ")
+    await db.users.update_one({"id": uid}, {"$set": {"role": role}})
+    return {"ok": True}
+
+# ------------------- Alerts -------------------
+def _month_diff(m1: str, m2: str) -> int:
+    try:
+        y1, mo1 = map(int, m1.split("-"))
+        y2, mo2 = map(int, m2.split("-"))
+        return (y2 - y1) * 12 + (mo2 - mo1)
+    except Exception:
+        return 0
+
+@api.get("/alerts")
+async def get_alerts(user: dict = Depends(get_current_user)):
+    """Trả về danh sách cụ thể: phòng có hợp đồng sắp hết hạn (<=30 ngày) & hoá đơn quá hạn."""
+    # Expiring contracts (<= 30 days)
+    contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
+    expiring = []
+    for c in contracts:
+        c2 = await compute_contract_status(c)
+        if c2["display_status"] == "expiring_soon":
+            room = await db.rooms.find_one({"id": c["room_id"]}, {"_id": 0})
+            prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
+            tenant_names = []
+            for tid in c.get("tenant_ids", []):
+                t = await db.tenants.find_one({"id": tid}, {"_id": 0})
+                if t: tenant_names.append(t.get("full_name"))
+            expiring.append({
+                "contract_id": c["id"], "contract_code": c.get("contract_code"),
+                "end_date": c["end_date"], "days_remaining": c2["days_remaining"],
+                "room_id": room["id"] if room else None,
+                "room_name": room.get("room_name") if room else "—",
+                "property_name": prop.get("name") if prop else "",
+                "tenant_names": tenant_names,
+            })
+    expiring.sort(key=lambda x: x.get("days_remaining") or 999)
+
+    # Overdue invoices: issued/overdue AND billing_month < current month
+    now_month = datetime.now(timezone.utc).strftime("%Y-%m")
+    invs = await db.invoices.find(
+        {"status": {"$in": ["issued", "overdue"]}}, {"_id": 0}
+    ).to_list(5000)
+    overdue = []
+    for inv in invs:
+        if inv["billing_month"] < now_month:
+            # Auto-flip to 'overdue' status
+            if inv["status"] != "overdue":
+                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "overdue"}})
+                inv["status"] = "overdue"
+            room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
+            prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
+            overdue.append({
+                "invoice_id": inv["id"], "billing_month": inv["billing_month"],
+                "total_amount": inv["total_amount"],
+                "months_overdue": _month_diff(inv["billing_month"], now_month),
+                "room_id": inv["room_id"],
+                "room_name": room.get("room_name") if room else "—",
+                "property_name": prop.get("name") if prop else "",
+            })
+    overdue.sort(key=lambda x: -x["months_overdue"])
+    return {"expiring_contracts": expiring, "overdue_invoices": overdue}
+
+# ------------------- Dashboard -------------------
+@api.get("/dashboard/summary")
+async def dashboard(user: dict = Depends(get_current_user)):
+    props = await db.properties.count_documents({"status": "active"})
+    rooms_total = await db.rooms.count_documents({})
+    rooms_occupied = await db.rooms.count_documents({"status": "occupied"})
+    rooms_available = await db.rooms.count_documents({"status": "available"})
+    rooms_maintenance = await db.rooms.count_documents({"status": "maintenance"})
+
+    # expiring contracts
+    contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
+    expiring = 0
+    for c in contracts:
+        c2 = await compute_contract_status(c)
+        if c2["display_status"] == "expiring_soon":
+            expiring += 1
+
+    unpaid = await db.invoices.aggregate([
+        {"$match": {"status": {"$in": ["issued", "overdue"]}}},
+        {"$group": {"_id": None, "s": {"$sum": "$total_amount"}, "n": {"$sum": 1}}},
+    ]).to_list(1)
+    paid = await db.invoices.aggregate([
+        {"$match": {"status": "paid"}},
+        {"$group": {"_id": None, "s": {"$sum": "$total_amount"}}},
+    ]).to_list(1)
+
+    monthly = await db.invoices.aggregate([
+        {"$match": {"status": {"$ne": "cancelled"}}},
+        {"$group": {"_id": "$billing_month",
+                   "total": {"$sum": "$total_amount"},
+                   "paid": {"$sum": {"$cond": [{"$eq": ["$status", "paid"]}, "$total_amount", 0]}}}},
+        {"$sort": {"_id": 1}},
+    ]).to_list(24)
+
+    tenants_staying = await db.tenants.count_documents({"status": "staying"})
+    occupancy = round(rooms_occupied / rooms_total * 100) if rooms_total else 0
+
+    return {
+        "properties": props,
+        "rooms_total": rooms_total,
+        "rooms_occupied": rooms_occupied,
+        "rooms_available": rooms_available,
+        "rooms_maintenance": rooms_maintenance,
+        "tenants_staying": tenants_staying,
+        "occupancy_pct": occupancy,
+        "contracts_expiring": expiring,
+        "revenue_paid": (paid[0]["s"] if paid else 0),
+        "revenue_unpaid": (unpaid[0]["s"] if unpaid else 0),
+        "unpaid_count": (unpaid[0]["n"] if unpaid else 0),
+        "monthly": [{"month": m["_id"], "total": m["total"], "paid": m["paid"]} for m in monthly],
+    }
+
+# ------------------- App setup -------------------
+@api.get("/health", include_in_schema=False)
+async def health():
+    return {"status": "ok", "service": "lumi-manager"}
+
+app.include_router(api)
+
+# Same-origin requests do not require CORS. These origins are mainly for local
+# development when React runs on :3000 and FastAPI runs on :8001.
+cors_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip() and origin.strip() != "*"
+]
+if cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_credentials=True,
+        allow_origins=cors_origins,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+# ------------------- Seed -------------------
+DEFAULT_PAYMENT_NOTES = (
+    "Lưu ý: Vui lòng thanh toán trong 3 ngày (từ ngày 1 đến ngày 3 của tháng trên phiếu ghi)\n"
+    "*Sau ngày 06 sẽ phạt thêm 500k/ngày\n"
+    "*Sau ngày 08 sẽ xóa vân tay khỏi tòa nhà\n"
+    "*Sau 10 ngày sẽ cho nhân viên qua dọn đồ và thu hồi lại phòng."
+)
+
+
+async def seed_users():
+    await db.users.create_index("email", unique=True)
+
+    admin_email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    admin_pw = os.environ.get("ADMIN_PASSWORD", "")
+    if admin_email and admin_pw:
+        existing = await db.users.find_one({"email": admin_email})
+        if not existing:
+            await db.users.insert_one({
+                "id": new_id(), "email": admin_email, "name": "Chủ nhà LUMI",
+                "role": "owner", "password_hash": hash_password(admin_pw),
+                "created_at": now_iso(),
+            })
+        elif not verify_password(admin_pw, existing["password_hash"]):
+            await db.users.update_one(
+                {"email": admin_email},
+                {"$set": {"password_hash": hash_password(admin_pw), "role": "owner"}},
+            )
+    else:
+        logger.warning("ADMIN_EMAIL/ADMIN_PASSWORD are not set; no owner account was seeded.")
+
+    mgr_email = os.environ.get("MANAGER_EMAIL", "").strip().lower()
+    mgr_pw = os.environ.get("MANAGER_PASSWORD", "")
+    if mgr_email and mgr_pw:
+        existing = await db.users.find_one({"email": mgr_email})
+        if not existing:
+            await db.users.insert_one({
+                "id": new_id(), "email": mgr_email, "name": "Quản lý vận hành",
+                "role": "manager", "password_hash": hash_password(mgr_pw),
+                "created_at": now_iso(),
+            })
+        elif not verify_password(mgr_pw, existing["password_hash"]):
+            await db.users.update_one(
+                {"email": mgr_email},
+                {"$set": {"password_hash": hash_password(mgr_pw), "role": "manager"}},
+            )
+
+
+async def migrate_schema_if_needed():
+    """Record schema version without destructive production migrations.
+
+    The original development build dropped operational collections whenever the
+    schema marker changed. That is unsafe for a deployed property-management
+    system, so production upgrades must use explicit, non-destructive migrations.
+    """
+    meta = await db.meta.find_one({"key": "schema"})
+    if meta and meta.get("value") == SCHEMA_VERSION:
+        return
+    await db.meta.update_one(
+        {"key": "schema"},
+        {"$set": {"value": SCHEMA_VERSION, "updated_at": now_iso()}},
+        upsert=True,
+    )
+    logger.info("Schema marker updated to %s without deleting operational data.", SCHEMA_VERSION)
+
+
+async def backfill_property_payment_fields():
+    """Backfill payment fields on existing properties (idempotent)."""
+    await db.properties.update_many({"payment_bank_name": {"$exists": False}}, {"$set": {
+        "invoice_title": "", "invoice_logo_text": "LUMI STAY",
+        "payment_bank_name": "", "payment_account_number": "", "payment_account_holder": "",
+        "payment_transfer_note": "", "payment_qr_image": "", "payment_notes": DEFAULT_PAYMENT_NOTES,
+    }})
+
+
+async def seed_properties():
+    p1 = {"id": new_id(), "created_at": now_iso(), "name": "Lumi House Tân Bình",
+          "address": "128 Hoàng Hoa Thám, Q. Tân Bình, TP.HCM", "note": "Nhà trọ 2 tầng, 6 phòng",
+          "status": "active",
+          "invoice_title": "HÓA ĐƠN TIỀN NHÀ 128 HOÀNG HOA THÁM",
+          "invoice_logo_text": "LUMI STAY",
+          "payment_bank_name": "VPBANK", "payment_account_number": "564759945",
+          "payment_account_holder": "CÔNG TY TNHH LUMI STAY",
+          "payment_transfer_note": "Ghi tên + số phòng + HHT",
+          "payment_qr_image": "", "payment_notes": DEFAULT_PAYMENT_NOTES}
+    p2 = {"id": new_id(), "created_at": now_iso(), "name": "Lumi Tower Bình Thạnh",
+          "address": "88 Điện Biên Phủ, Q. Bình Thạnh, TP.HCM", "note": "Căn hộ dịch vụ 4 phòng",
+          "status": "active",
+          "invoice_title": "HÓA ĐƠN TIỀN NHÀ 88 ĐIỆN BIÊN PHỦ",
+          "invoice_logo_text": "LUMI STAY",
+          "payment_bank_name": "VIETCOMBANK", "payment_account_number": "0071000876543",
+          "payment_account_holder": "CÔNG TY TNHH LUMI STAY",
+          "payment_transfer_note": "Ghi tên + số phòng + DBP",
+          "payment_qr_image": "", "payment_notes": DEFAULT_PAYMENT_NOTES}
+    await db.properties.insert_many([p1, p2])
+    return p1, p2
+
+
+async def seed_rooms(p1, p2):
+    rooms_data = []
+    for prop, rents in [(p1, [3500000, 3800000, 4000000, 4200000, 4500000, 5000000]),
+                       (p2, [5500000, 6000000, 6500000, 7000000])]:
+        for i, rent in enumerate(rents, start=1):
+            rooms_data.append({
+                "id": new_id(), "created_at": now_iso(),
+                "property_id": prop["id"], "room_name": f"P{i:02d}",
+                "rent_price": rent, "electricity_price_per_kwh": 3500,
+                "water_price_per_person": 100000, "service_fee_per_room": 100000,
+                "status": "available", "note": ""
+            })
+    await db.rooms.insert_many(rooms_data)
+    return rooms_data
+
+
+async def seed_tenants(occupied_rooms):
+    tenant_data = [
+        ("Nguyễn Văn An", "0901234567", "079201234567", "1995-03-12", "Hà Nội"),
+        ("Trần Thị Mai", "0909876543", "079192234567", "1998-07-21", "Nghệ An"),
+        ("Lê Hoàng Nam", "0912345678", "079195445566", "1992-11-05", "Đà Nẵng"),
+        ("Phạm Thu Hà", "0938111222", "079198334455", "2000-02-18", "Cần Thơ"),
+        ("Đỗ Minh Khang", "0978555666", "079200112233", "1997-09-30", "Bình Dương"),
+        ("Vũ Thị Lan", "0988112233", "079199778899", "1999-05-14", "Long An"),
+        ("Hoàng Quốc Anh", "0909001100", "079197223344", "1996-01-09", "Hải Phòng"),
+        ("Bùi Thuỳ Dung", "0932445566", "079198556677", "1998-10-27", "Vũng Tàu"),
+    ]
+    tenants = []
+    ti = 0
+    for r in occupied_rooms:
+        for _ in range(2):
+            if ti >= len(tenant_data):
+                break
+            n, p, c, b, a = tenant_data[ti]
+            ti += 1
+            tenants.append({
+                "id": new_id(), "created_at": now_iso(),
+                "full_name": n, "phone": p, "identity_number": c, "birth_date": b,
+                "permanent_address": a, "room_id": r["id"],
+                "move_in_date": "2025-09-01", "move_out_date": "",
+                "status": "staying",
+            })
+    await db.tenants.insert_many(tenants)
+    for r in occupied_rooms:
+        await db.rooms.update_one({"id": r["id"]}, {"$set": {"status": "occupied"}})
+    return tenants
+
+
+async def seed_contracts(occupied_rooms, tenants):
+    exp_soon = (today() + timedelta(days=15)).isoformat()
+    end_dates = ["2026-08-31", "2026-11-30", exp_soon, "2027-02-28"]
+    contracts = []
+    for i, r in enumerate(occupied_rooms):
+        tids = [t["id"] for t in tenants if t["room_id"] == r["id"]]
+        contracts.append({
+            "id": new_id(), "created_at": now_iso(),
+            "room_id": r["id"], "contract_code": f"HD-2025-{i+1:03d}",
+            "tenant_ids": tids, "start_date": "2025-09-01",
+            "end_date": end_dates[i], "deposit_amount": r["rent_price"],
+            "rent_price": r["rent_price"], "status": "active", "note": "",
+        })
+    await db.contracts.insert_many(contracts)
+    return contracts
+
+
+async def seed_meters(occupied_rooms, months):
+    meters = []
+    for r in occupied_rooms:
+        base_prev = 1000
+        for i, m in enumerate(months):
+            prev = base_prev + i * 110
+            curr = prev + 110 + (i * 5)
+            consumed = curr - prev
+            meters.append({
+                "id": new_id(), "created_at": now_iso(),
+                "room_id": r["id"], "billing_month": m,
+                "previous_reading": prev, "current_reading": curr,
+                "consumed_kwh": consumed,
+                "unit_price": r["electricity_price_per_kwh"],
+                "amount": consumed * r["electricity_price_per_kwh"],
+            })
+    await db.meter_readings.insert_many(meters)
+    return meters
+
+
+async def seed_invoices(occupied_rooms, tenants, contracts, meters, months):
+    invoices = []
+    for r in occupied_rooms:
+        tenants_cnt = sum(1 for t in tenants if t["room_id"] == r["id"] and t["status"] == "staying")
+        for m in months:
+            meter = next((x for x in meters if x["room_id"] == r["id"] and x["billing_month"] == m), None)
+            e = meter["amount"] if meter else 0
+            w = tenants_cnt * r["water_price_per_person"]
+            s = r["service_fee_per_room"]
+            rent = r["rent_price"]
+            total = rent + e + w + s
+            status = "paid" if m != "2026-02" else "issued"
+            invoices.append({
+                "id": new_id(), "created_at": now_iso(),
+                "room_id": r["id"], "contract_id": next((c["id"] for c in contracts if c["room_id"] == r["id"]), None),
+                "billing_month": m, "room_rent": rent,
+                "electricity_amount": e, "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
+                "water_amount": w, "tenants_count": tenants_cnt,
+                "service_amount": s, "extra_amount": 0, "discount_amount": 0,
+                "total_amount": total, "status": status,
+                "issued_at": now_iso(), "paid_at": now_iso() if status == "paid" else None,
+                "note": "",
+            })
+    await db.invoices.insert_many(invoices)
+
+
+async def seed_notifications(contracts, occupied_rooms):
+    await db.notifications.insert_many([
+        {"id": new_id(), "created_at": now_iso(), "type": "info",
+         "reference_id": None, "title": "Chào mừng đến với LUMI MANAGER",
+         "message": "Đã có dữ liệu demo gồm 2 căn hộ, 10 phòng, hợp đồng và hoá đơn mẫu.",
+         "kind": "info", "read": False},
+    ])
+    for c in contracts:
+        c2 = await compute_contract_status(c)
+        if c2["display_status"] == "expiring_soon":
+            room = next((r for r in occupied_rooms if r["id"] == c["room_id"]), None)
+            await db.notifications.insert_one({
+                "id": new_id(), "created_at": now_iso(),
+                "type": "contract_expiring", "reference_id": c["id"],
+                "title": "Hợp đồng sắp hết hạn",
+                "message": f"Hợp đồng {c['contract_code']} phòng {room['room_name'] if room else ''} còn {c2['days_remaining']} ngày sẽ hết hạn.",
+                "kind": "warning", "read": False,
+            })
+
+
+async def seed_data():
+    await seed_users()
+    await migrate_schema_if_needed()
+    await backfill_property_payment_fields()
+
+    if os.environ.get("SEED_DEMO_DATA", "false").lower() != "true":
+        return
+
+    if await db.properties.count_documents({}) > 0:
+        return
+
+    p1, p2 = await seed_properties()
+    rooms_data = await seed_rooms(p1, p2)
+    occupied_rooms = rooms_data[:4]
+    tenants = await seed_tenants(occupied_rooms)
+    contracts = await seed_contracts(occupied_rooms, tenants)
+    months = ["2025-12", "2026-01", "2026-02"]
+    meters = await seed_meters(occupied_rooms, months)
+    await seed_invoices(occupied_rooms, tenants, contracts, meters, months)
+    await seed_notifications(contracts, occupied_rooms)
+
+    logger.info("Seed v2 completed.")
+
+@app.on_event("startup")
+async def startup():
+    await seed_data()
+
+@app.on_event("shutdown")
+async def shutdown():
+    client.close()
+
+# ------------------- Production frontend -------------------
+# The Docker build copies the React production build here so frontend and API
+# share one HTTPS origin. This avoids cross-domain cookie/CORS complexity.
+FRONTEND_BUILD_DIR = ROOT_DIR.parent / "frontend_build"
+if FRONTEND_BUILD_DIR.exists():
+    static_dir = FRONTEND_BUILD_DIR / "static"
+    if static_dir.exists():
+        app.mount("/static", StaticFiles(directory=static_dir), name="frontend-static")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_frontend(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+
+        requested = (FRONTEND_BUILD_DIR / full_path).resolve()
+        build_root = FRONTEND_BUILD_DIR.resolve()
+
+        # Serve real files from the CRA build (manifest, logo, etc.) but prevent
+        # path traversal outside the build directory.
+        if requested.is_relative_to(build_root) and requested.is_file():
+            return FileResponse(requested)
+
+        # BrowserRouter client-side routes fall back to index.html.
+        return FileResponse(FRONTEND_BUILD_DIR / "index.html")
+
