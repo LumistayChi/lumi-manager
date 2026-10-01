@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, fmtVND } from "../lib/api";
-import { Plus, Zap, Filter } from "lucide-react";
+import { Plus, Zap, Filter, Pencil } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -13,6 +13,9 @@ export default function MeterReadings() {
   const [props, setProps] = useState([]);
   const [filterMonth, setFilterMonth] = useState("all");
   const [open, setOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [editForm, setEditForm] = useState(null);
   const [form, setForm] = useState({
     room_id: "", billing_month: new Date().toISOString().slice(0, 7),
     previous_reading: 0, current_reading: 0,
@@ -32,11 +35,22 @@ export default function MeterReadings() {
     [list, filterMonth]
   );
 
-  const onRoomChange = async (rid) => {
-    // auto-prefill previous reading from latest meter of this room
-    const roomMeters = list.filter((m) => m.room_id === rid).sort((a, b) => b.billing_month.localeCompare(a.billing_month));
-    const prev = roomMeters[0]?.current_reading || 0;
-    setForm({ ...form, room_id: rid, previous_reading: prev });
+  const getSuggestedPrevious = (rid, billingMonth) => {
+    if (!rid || !billingMonth) return 0;
+    const priorMeters = list
+      .filter((m) => m.room_id === rid && m.billing_month < billingMonth)
+      .sort((a, b) => b.billing_month.localeCompare(a.billing_month));
+    return priorMeters[0]?.current_reading ?? 0;
+  };
+
+  const onRoomChange = (rid) => {
+    const prev = getSuggestedPrevious(rid, form.billing_month);
+    setForm((f) => ({ ...f, room_id: rid, previous_reading: prev }));
+  };
+
+  const onMonthChange = (billingMonth) => {
+    const prev = getSuggestedPrevious(form.room_id, billingMonth);
+    setForm((f) => ({ ...f, billing_month: billingMonth, previous_reading: prev }));
   };
 
   const submit = async () => {
@@ -45,6 +59,30 @@ export default function MeterReadings() {
       await api.post(`/rooms/${form.room_id}/meter-readings`, form);
       toast.success("Đã ghi chỉ số điện");
       setOpen(false); load();
+    } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
+  };
+
+  const openEdit = (meter) => {
+    setEditId(meter.id);
+    setEditForm({
+      room_id: meter.room_id,
+      billing_month: meter.billing_month,
+      previous_reading: meter.previous_reading,
+      current_reading: meter.current_reading,
+      unit_price: meter.unit_price,
+    });
+    setEditOpen(true);
+  };
+
+  const submitEdit = async () => {
+    try {
+      if (!editId || !editForm) return;
+      await api.put(`/meter-readings/${editId}`, editForm);
+      toast.success("Đã cập nhật chỉ số điện");
+      setEditOpen(false);
+      setEditId(null);
+      setEditForm(null);
+      load();
     } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
   };
 
@@ -69,9 +107,13 @@ export default function MeterReadings() {
                   {rooms.filter((r) => r.status === "occupied").map((r) => <option key={r.id} value={r.id}>{propMap[r.property_id]} · {r.room_name}</option>)}
                 </select>
               </div>
-              <div><Label>Tháng</Label><Input type="month" value={form.billing_month} onChange={(e) => setForm({ ...form, billing_month: e.target.value })} /></div>
+              <div><Label>Tháng</Label><Input type="month" value={form.billing_month} onChange={(e) => onMonthChange(e.target.value)} /></div>
               <div className="grid grid-cols-2 gap-3">
-                <div><Label>Chỉ số đầu kỳ</Label><Input type="number" value={form.previous_reading} onChange={(e) => setForm({ ...form, previous_reading: +e.target.value })} /></div>
+                <div>
+                  <Label>Chỉ số đầu kỳ</Label>
+                  <Input type="number" value={form.previous_reading} onChange={(e) => setForm({ ...form, previous_reading: +e.target.value })} />
+                  <p className="text-[11px] text-slate-500 mt-1">Tự lấy từ chỉ số cuối gần nhất trước tháng này. Có thể sửa nếu số liệu cũ bị sai.</p>
+                </div>
                 <div><Label>Chỉ số cuối kỳ</Label><Input type="number" value={form.current_reading} onChange={(e) => setForm({ ...form, current_reading: +e.target.value })} data-testid="meter-current" /></div>
               </div>
               <div className="rounded-lg bg-blue-50 border border-blue-100 p-3 text-sm space-y-1">
@@ -100,7 +142,7 @@ export default function MeterReadings() {
               <th className="text-left px-4 py-3">Phòng</th><th className="text-left px-4 py-3">Căn hộ</th>
               <th className="text-left px-4 py-3">Tháng</th><th className="text-right px-4 py-3">Chỉ số đầu</th>
               <th className="text-right px-4 py-3">Chỉ số cuối</th><th className="text-right px-4 py-3">Tiêu thụ</th>
-              <th className="text-right px-4 py-3">Đơn giá</th><th className="text-right px-4 py-3">Thành tiền</th>
+              <th className="text-right px-4 py-3">Đơn giá</th><th className="text-right px-4 py-3">Thành tiền</th><th className="text-right px-4 py-3">Thao tác</th>
             </tr></thead>
             <tbody>
               {filtered.map((m) => {
@@ -115,14 +157,37 @@ export default function MeterReadings() {
                     <td className="px-4 py-3 text-right font-mono-tabular font-bold"><Zap className="h-3 w-3 inline text-amber-500" /> {m.consumed_kwh} kWh</td>
                     <td className="px-4 py-3 text-right font-mono-tabular text-xs">{fmtVND(m.unit_price)}</td>
                     <td className="px-4 py-3 text-right font-mono-tabular font-bold text-blue-700">{fmtVND(m.amount)}</td>
+                    <td className="px-4 py-3 text-right"><Button variant="outline" size="sm" onClick={() => openEdit(m)}><Pencil className="h-3.5 w-3.5 mr-1" />Sửa</Button></td>
                   </tr>
                 );
               })}
-              {filtered.length === 0 && <tr><td colSpan={8} className="text-center py-12 text-slate-400">Chưa có bản ghi điện</td></tr>}
+              {filtered.length === 0 && <tr><td colSpan={9} className="text-center py-12 text-slate-400">Chưa có bản ghi điện</td></tr>}
             </tbody>
           </table>
         </div>
       </div>
+      <Dialog open={editOpen} onOpenChange={setEditOpen}>
+        <DialogContent className="bg-white max-w-md">
+          <DialogHeader><DialogTitle>Sửa chỉ số điện</DialogTitle></DialogHeader>
+          {editForm && (
+            <div className="space-y-3">
+              <div><Label>Tháng</Label><Input type="month" value={editForm.billing_month} disabled /></div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label>Chỉ số đầu kỳ</Label>
+                  <Input type="number" value={editForm.previous_reading} onChange={(e) => setEditForm({ ...editForm, previous_reading: +e.target.value })} />
+                  <p className="text-[11px] text-slate-500 mt-1">Có thể điều chỉnh nếu chỉ số đầu kỳ thực tế khác số hệ thống tự lấy.</p>
+                </div>
+                <div><Label>Chỉ số cuối kỳ</Label><Input type="number" value={editForm.current_reading} onChange={(e) => setEditForm({ ...editForm, current_reading: +e.target.value })} /></div>
+              </div>
+              <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-800">
+                Nếu bạn sửa chỉ số cuối kỳ, hệ thống chỉ tự cập nhật chỉ số đầu kỳ của tháng kế tiếp khi tháng kế tiếp vẫn đang dùng đúng số cũ này. Nếu tháng kế tiếp đã được chỉnh tay, hệ thống sẽ giữ nguyên.
+              </div>
+            </div>
+          )}
+          <DialogFooter><Button onClick={submitEdit} className="bg-blue-600 hover:bg-blue-700">Lưu thay đổi</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

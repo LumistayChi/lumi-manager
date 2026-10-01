@@ -60,7 +60,15 @@ export default function RoomDetail() {
     setMeters(m.data);
     setContracts(c.data.filter((x) => x.room_id === rid));
     setPromos(pr.data);
-    if (m.data.length > 0) setMeterForm((f) => ({ ...f, previous_reading: m.data[0].current_reading }));
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const priorMeters = m.data
+      .filter((x) => x.billing_month < currentMonth)
+      .sort((a, b) => b.billing_month.localeCompare(a.billing_month));
+    setMeterForm((f) => ({
+      ...f,
+      billing_month: currentMonth,
+      previous_reading: priorMeters[0]?.current_reading ?? 0,
+    }));
     if (room) setContractForm((f) => ({ ...f, rent_price: room.rent_price, deposit_amount: room.rent_price }));
   }, [rid]);
   useEffect(() => { load(); }, [load]);
@@ -88,6 +96,18 @@ export default function RoomDetail() {
     await api.put(`/tenants/${t.id}`, { ...t, status: "staying", move_out_date: "" });
     toast.success("Khách đã quay lại ở"); load();
   };
+
+  const onMeterMonthChange = (billingMonth) => {
+    const priorMeters = meters
+      .filter((m) => m.billing_month < billingMonth)
+      .sort((a, b) => b.billing_month.localeCompare(a.billing_month));
+    setMeterForm((f) => ({
+      ...f,
+      billing_month: billingMonth,
+      previous_reading: priorMeters[0]?.current_reading ?? 0,
+    }));
+  };
+
   const addMeter = async () => {
     try {
       await api.post(`/rooms/${rid}/meter-readings`, { ...meterForm, room_id: rid });
@@ -195,6 +215,7 @@ export default function RoomDetail() {
             room={room} meters={meters} nowMonth={nowMonth} hasReadingThisMonth={hasReadingThisMonth}
             meterOpen={meterOpen} setMeterOpen={setMeterOpen}
             meterForm={meterForm} setMeterForm={setMeterForm} addMeter={addMeter}
+            onMeterMonthChange={onMeterMonthChange}
           />
         </TabsContent>
       </Tabs>
