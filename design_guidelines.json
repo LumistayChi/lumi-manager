@@ -1,0 +1,198 @@
+{
+  "application_name": "LUMI MANAGER",
+  "tagline": "Nền tảng quản lý nhà trọ, căn hộ dịch vụ & phòng cho thuê chuyên nghiệp",
+  "language": "Vietnamese (Tiếng Việt)",
+  "currency": "VND (₫)",
+  "theme_style": "Bright, Clean SaaS UI with High Legibility & Precision Controls",
+  "color_palette": {
+    "mode": "Light Default with High-Contrast Dark Mode Support",
+    "primary": {
+      "main": "#2563EB",
+      "hover": "#1D4ED8",
+      "light": "#EFF6FF",
+      "dark": "#1E40AF",
+      "description": "Royal Trust Blue - conveys security, reliability and modern corporate SaaS polish."
+    },
+    "secondary": {
+      "main": "#0D9488",
+      "hover": "#0F766E",
+      "light": "#CCFBF1",
+      "description": "Emerald Teal - represents financial clarity, growth, and clean property operations."
+    },
+    "accents": {
+      "amber": "#F59E0B",
+      "rose": "#F43F5E",
+      "indigo": "#6366F1",
+      "slate": "#475569"
+    },
+    "backgrounds": {
+      "page_light": "#F8FAFC",
+      "card_light": "#FFFFFF",
+      "sidebar_light": "#FFFFFF",
+      "header_light": "rgba(255, 255, 255, 0.85)",
+      "page_dark": "#0F172A",
+      "card_dark": "#1E293B",
+      "sidebar_dark": "#0F172A"
+    },
+    "text": {
+      "primary_light": "#0F172A",
+      "secondary_light": "#475569",
+      "muted_light": "#64748B",
+      "primary_dark": "#F8FAFC",
+      "secondary_dark": "#94A3B8"
+    },
+    "status_badges": {
+      "occupied": {
+        "bg": "#DCFCE7",
+        "text": "#15803D",
+        "border": "#86EFAC",
+        "label": "Đã cho thuê"
+      },
+      "available": {
+        "bg": "#DBEAFE",
+        "text": "#1D4ED8",
+        "border": "#93C5FD",
+        "label": "Còn trống"
+      },
+      "maintenance": {
+        "bg": "#FEF3C7",
+        "text": "#B45309",
+        "border": "#FCD34D",
+        "label": "Đang bảo trì"
+      },
+      "overdue": {
+        "bg": "#FFE4E6",
+        "text": "#BE123C",
+        "border": "#FDA4AF",
+        "label": "Quá hạn thanh toán"
+      },
+      "paid": {
+        "bg": "#E0E7FF",
+        "text": "#3730A3",
+        "border": "#A5B4FC",
+        "label": "Đã thanh toán"
+      }
+    }
+  },
+  "typography": {
+    "heading_font": "Plus Jakarta Sans, Be Vietnam Pro, sans-serif",
+    "body_font": "Be Vietnam Pro, Inter, system-ui, sans-serif",
+    "mono_font": "JetBrains Mono, Roboto Mono, monospace",
+    "hierarchy": {
+      "h1_hero": "text-3xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-tight",
+      "h2_section": "text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100",
+      "h3_card": "text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100",
+      "body_base": "text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-300",
+      "caption_label": "text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400",
+      "currency_stat": "font-mono font-bold tracking-tight"
+    }
+  },
+  "responsive": {
+    "breakpoint": "Mobile-first baseline (sm: 640px, md: 768px, lg: 1024px, xl: 1280px)",
+    "layout": "Mobile: Collapsible side drawer with fixed bottom navigation bar for high-frequency actions. Desktop: Left sidebar (260px) + sticky glass topbar header.",
+    "typography": "Fluid scaling with rem units. Form inputs set to min 16px font-size to prevent automatic iOS zoom on focus.",
+    "tap_targets": "Minimum 44px x 44px touch targets for all mobile buttons, tabs, table action icons, and status filters.",
+    "overflow_guard": "All data tables enclosed in horizontal scroll containers (`overflow-x-auto`) with sticky action columns."
+  },
+  "layout_and_navigation": {
+    "public_landing": {
+      "type": "SEO-friendly conversion marketing page",
+      "sections": [
+        "Sticky Navigation Bar with Logo, Features, Pricing, Testimonials, Role Switch Demo, and Login/Register CTA",
+        "Hero Section with bold Vietnamese pitch, metric counters, live interactive room status preview card, and instant CTA",
+        "Key Feature Bento Grid (Room tracking, Automated Utility Meter Calculator, Tax-oriented Reports, Temporary Residence helper)",
+        "Pricing Calculator & Tier Switcher (Under 10 rooms free, Pro for 11-50 rooms, Enterprise for multi-building chains)",
+        "Customer Testimonials & Social Proof (Property owners from Ho Chi Minh City, Ha Noi, Da Nang)",
+        "SEO Footer with quick links, hotline support, registration terms, and copyright notice"
+      ]
+    },
+    "dashboard_app": {
+      "type": "High-density operational SaaS workspace",
+      "sidebar_items": [
+        "Tổng quan (Dashboard)",
+        "Tòa nhà & Phòng (Properties & Rooms)",
+        "Khách thuê (Tenants & Temporary Reg)",
+        "Hợp đồng & Cọc (Contracts & Deposits)",
+        "Hóa đơn tháng (Monthly Invoices & Metering)",
+        "Thu chi & Báo cáo (Income/Expense & Tax)",
+        "Xe máy & Tài sản (Motorcycles & Assets)",
+        "Thông báo (Notifications)",
+        "Cài đặt & Phân quyền (Settings & Permissions)"
+      ],
+      "top_bar": {
+        "components": [
+          "Mobile Drawer Trigger (Hamburger button)",
+          "Active Building / Property Selector Dropdown",
+          "Role Badge Toggle (Chủ nhà / Quản lý vận hành switcher for demo)",
+          "Global Quick Search (Cmd+K / Search rooms, tenants, invoices)",
+          "Excel Import Quick Button",
+          "Notification Bell with unread counter badge",
+          "User Profile Avatar Menu with Logout & Settings"
+        ]
+      }
+    }
+  },
+  "key_features_and_modules": {
+    "owner_vs_manager_roles": {
+      "owner_access": "Full access to revenue, profit margins, tax reports, contract deletion, property setup, rate configurations.",
+      "manager_access": "Operational access to meter entry, collecting rent, room status changes, tenant profile addition, asset check."
+    },
+    "room_matrix_grid": {
+      "display_modes": "Grid Card View vs Filterable Data Table View",
+      "filters": "Filter by Building, Floor, Status (Còn trống, Đã thuê, Bảo trì), Rent Tier",
+      "card_details": "Room Number, Tenant Name, Contract Expiry Badge, Electricity/Water Meter status, Price in VND"
+    },
+    "utility_meter_and_invoice_engine": {
+      "meter_input": "Quick batch entry modal for Old Reading -> New Reading for Electricity (kWh) & Water (m³)",
+      "invoice_formula": "Rent + (Elect_Usage * Rate) + (Water_Usage * Rate) + Fixed Services (Internet, Trash, Elevator, Parking)",
+      "export_actions": "Download PDF Invoice, Send Zalo/SMS reminder template, Print receipt"
+    },
+    "tenant_and_temporary_residence": {
+      "info_fields": "Full Name, Phone, CCCD/Passport ID, Permanent Address, Vehicle Plate, ID photo upload placeholders",
+      "temporary_residence_tag": "Trạng thái Đăng ký Tạm trú (Đã đăng ký / Chưa đăng ký / Quá hạn) with CSV export for police submission"
+    },
+    "tax_oriented_reports": {
+      "tax_flat_rate": "Calculation helper for 7% household business tax (5% VAT + 2% PIT for Vietnam rental property revenue > 100M VND/year)",
+      "monthly_breakdown": "Interactive Recharts line & bar chart comparing gross revenue, operating costs, net profit, and estimated tax liability"
+    },
+    "excel_import_modal": {
+      "function": "Allows bulk import of existing Rooms list or Tenants list from Excel (.xlsx/.csv)",
+      "features": "File drag-and-drop zone, sample template download link, data validation table preview before committing"
+    }
+  },
+  "image_urls": {
+    "landing_hero_interior": "https://images.unsplash.com/photo-1738168279272-c08d6dd22002?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjY2NzF8MHwxfHNlYXJjaHwxfHxtb2Rlcm4lMjBhcGFydG1lbnQlMjBpbnRlcmlvcnxlbnwwfHx8fDE3OTA4NTAzMDV8MA&ixlib=rb-4.1.0&q=85",
+    "modern_living_room": "https://images.unsplash.com/photo-1682184805271-11671b7ecf4c?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjY2NzF8MHwxfHNlYXJjaHw0fHxtb2Rlcm4lMjBhcGFydG1lbnQlMjBpbnRlcmlvcnxlbnwwfHx8fDE3OTA4NTAzMDV8MA&ixlib=rb-4.1.0&q=85",
+    "studio_apartment": "https://images.unsplash.com/photo-1666282167632-c613fbeb163c?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjY2NzF8MHwxfHNlYXJjaHwyfHxtb2Rlcm4lMjBhcGFydG1lbnQlMjBpbnRlcmlvcnxlbnwwfHx8fDE3OTA4NTAzMDV8MA&ixlib=rb-4.1.0&q=85",
+    "building_exterior_1": "https://images.unsplash.com/photo-1564471925181-982d3a6c1a3f?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2ODl8MHwxfHNlYXJjaHszfHxjaXR5JTIwYXBhcnRtZW50JTIwYnVpbGRpbmd8ZW58MHx8fHwxNzkwODUwMzA1fDA&ixlib=rb-4.1.0&q=85",
+    "building_exterior_2": "https://images.unsplash.com/photo-1619994121345-b61cd610c5a6?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2ODl8MHwxfHNlYXJjaHw0fHxjaXR5JTIwYXBhcnRtZW50JTIwYnVpbGRpbmd8ZW58MHx8fHwxNzkwODUwMzA1fDA&ixlib=rb-4.1.0&q=85",
+    "high_rise_building": "https://images.unsplash.com/photo-1515829231605-2d8e4455af56?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2ODl8MHwxfHNlYXJjaHwyfHxjaXR5JTIwYXBhcnRtZW50JTIwYnVpbGRpbmd8ZW58MHx8fHwxNzkwODUwMzA1fDA&ixlib=rb-4.1.0&q=85"
+  },
+  "instructions_to_main_agent": [
+    "Build the app in React JS using Lucide icons (`lucide-react`) and Tailwind CSS classes.",
+    "Implement full mock state and interactive workflows for ALL 12 key modules listed in key_functionalities.",
+    "Ensure monetary values use Vietnamese currency formatting: `new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(value)` (e.g., 4.500.000 ₫).",
+    "Provide language strings purely in Vietnamese (Tiếng Việt) to match local user choice.",
+    "Add test identifiers (`data-testid`) to all key buttons, inputs, links, tabs, and status filters.",
+    "Use `sonner` for all toast feedback (e.g., when adding a tenant, recording an invoice payment, exporting tax report, or switching building).",
+    "Never leave dropdown or modal backgrounds transparent — always assign explicit solid/glass backgrounds like `bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800`.",
+    "Ensure grid elements are direct children of grid containers to respect layout CSS rules.",
+    "Include sample seed data for at least 2 properties (e.g., 'Lumi House Tân Bình', 'Lumi Tower Bình Thạnh') with 12+ rooms each, realistic Vietnamese tenant names (Nguyễn Văn An, Trần Thị Mai, Lê Hoàng Nam), real contract dates, and utility readings."
+  ],
+  "UNIVERSAL GUIDELINES FOR MAIN AGENT": [
+    "You tend to converge toward generic, 'on distribution' outputs. In frontend design, this creates what users call the 'AI slop' aesthetic. Avoid this: make creative, distinctive frontends that surprise and delight.",
+    "Dark colors look good when used independently without gradients. DO NOT use dark colors as gradients.",
+    "Don't make generic centered layouts, simplistic gradients, and uniform styling.",
+    "Create depth through layered design elements with z-index hierarchy.",
+    "Use glass-morphism effects with backdrop filters (12-24px blur).",
+    "You MUST NOT apply universal transition (e.g. `transition: all`). Always add transitions for specific interactive elements like button, input excluding transforms.",
+    "You MUST NOT center align the app container (no `.App { text-align: center; }`). Keep left-aligned natural reading flow.",
+    "Always use modern button styles like pill-shaped or crisp rectangular buttons with subtle hover elevation and active press effect.",
+    "NEVER use AI assistant emoji characters like 🤖, 🧠, 💭, 💡, 🔮, 🎯 for UI icons. Always use standard SVG icons from `lucide-react`.",
+    "Every interaction needs micro-animations - hover states, transitions, entrance animations. Static = dead.",
+    "Use generous spacing (Tailwind scale p-4 to p-12). Containers with borders must have internal padding to prevent text collision.",
+    "All interactive and key informational elements MUST include a `data-testid` attribute (e.g. `data-testid=\"add-room-button\"`, `data-testid=\"role-switcher-toggle\"`).",
+    "Toasts must use `sonner` (`import { toast } from 'sonner'`).",
+    "All files are JS/JSX (no TS/TSX files)."
+  ]
+}
