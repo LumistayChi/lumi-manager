@@ -1,0 +1,63 @@
+import { Plus } from "lucide-react";
+import { fmtVND } from "../../lib/api";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { Label } from "../../components/ui/label";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../../components/ui/dialog";
+
+export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, setForm, preview, generate }) {
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild><Button data-testid="add-invoice-btn" className="bg-blue-600 hover:bg-blue-700"><Plus className="h-4 w-4 mr-2" />Tạo hoá đơn tháng</Button></DialogTrigger>
+      <DialogContent className="bg-white max-w-lg">
+        <DialogHeader><DialogTitle>Tạo hoá đơn tự động</DialogTitle></DialogHeader>
+        <div className="space-y-3">
+          <div><Label>Phòng</Label>
+            <select className="w-full h-10 rounded-md border border-slate-200 px-3 bg-white text-sm" value={form.room_id} onChange={(e) => setForm({ ...form, room_id: e.target.value })} data-testid="invoice-room">
+              <option value="">— Chọn —</option>
+              {rooms.filter((r) => r.status === "occupied").map((r) => <option key={r.id} value={r.id}>{propMap[r.property_id]?.name} · {r.room_name}</option>)}
+            </select>
+          </div>
+          <div><Label>Tháng</Label><Input type="month" value={form.billing_month} onChange={(e) => setForm({ ...form, billing_month: e.target.value })} /></div>
+          <div className="grid grid-cols-2 gap-3">
+            <div><Label>Phụ phí khác (₫)</Label><Input type="number" value={form.extra_amount} onChange={(e) => setForm({ ...form, extra_amount: +e.target.value })} /></div>
+            <div><Label>Giảm trừ (₫)</Label><Input type="number" value={form.discount_amount} onChange={(e) => setForm({ ...form, discount_amount: +e.target.value })} /></div>
+          </div>
+          <div><Label>Ghi chú</Label><Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></div>
+
+          {preview && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-1.5 text-sm" data-testid="invoice-preview">
+              <div className="font-semibold text-blue-900 text-xs uppercase tracking-wider mb-1">Dự kiến tính tự động</div>
+              <div className="flex justify-between"><span>Tiền thuê</span><b className="font-mono-tabular">{fmtVND(preview.room_rent)}</b></div>
+              <div className="flex justify-between"><span>Tiền điện ({preview.electricity_consumed_kwh} kWh × {fmtVND(preview.electricity_unit_price)})</span><b className="font-mono-tabular">{fmtVND(preview.electricity_amount)}</b></div>
+              <div className="flex justify-between"><span>Tiền nước (<b data-testid="preview-tenants">{preview.tenants_count} người</b> × {fmtVND(preview.water_price_per_person)})</span><b className="font-mono-tabular text-cyan-700">{fmtVND(preview.water_amount)}</b></div>
+              <div className="flex justify-between"><span>Phí dịch vụ</span><b className="font-mono-tabular">{fmtVND(preview.service_amount)}</b></div>
+              {preview.applied_promotions?.length > 0 && (
+                <div className="pt-1 mt-1 border-t border-blue-200 space-y-1">
+                  <div className="text-[11px] uppercase tracking-wider text-blue-900 font-semibold">Khuyến mãi tự động</div>
+                  {preview.applied_promotions.map((p) => (
+                    <div key={p.id || p.name} className="flex justify-between text-xs" data-testid={`preview-promo-${p.id || p.name}`}>
+                      <span>{p.kind === "discount" ? "−" : "+"} {p.name}</span>
+                      <b className={`font-mono-tabular ${p.kind === "discount" ? "text-emerald-700" : "text-amber-700"}`}>{p.kind === "discount" ? "-" : "+"}{fmtVND(p.amount)}</b>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {preview.manual_extra > 0 && <div className="flex justify-between"><span>Phụ phí (nhập tay)</span><b className="font-mono-tabular">+{fmtVND(preview.manual_extra)}</b></div>}
+              {preview.manual_discount > 0 && <div className="flex justify-between"><span>Giảm trừ (nhập tay)</span><b className="font-mono-tabular text-rose-600">-{fmtVND(preview.manual_discount)}</b></div>}
+              <div className="pt-2 mt-1 border-t border-blue-200 flex justify-between items-center">
+                <span className="font-bold">TỔNG CỘNG</span>
+                <b className="font-display text-xl text-blue-700 font-mono-tabular" data-testid="preview-total">{fmtVND(preview.total_amount)}</b>
+              </div>
+              {!preview.has_meter_reading && <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded p-2">Chưa có chỉ số điện tháng này — tiền điện = 0. Vào Chi tiết phòng để ghi trước.</div>}
+              {preview.has_existing_invoice && <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2">Phòng này đã có hoá đơn trong tháng — không thể tạo thêm.</div>}
+            </div>
+          )}
+        </div>
+        <DialogFooter>
+          <Button data-testid="invoice-submit" onClick={generate} disabled={preview?.has_existing_invoice} className="bg-blue-600 hover:bg-blue-700">Tạo hoá đơn</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
