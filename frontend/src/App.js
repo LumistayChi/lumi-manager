@@ -13,6 +13,7 @@ import Tenants from "./pages/Tenants";
 import Contracts from "./pages/Contracts";
 import MeterReadings from "./pages/MeterReadings";
 import Invoices from "./pages/Invoices";
+import Finance from "./pages/Finance";
 import InvoicePrint from "./pages/InvoicePrint";
 import Notifications from "./pages/Notifications";
 import Settings from "./pages/Settings";
@@ -43,6 +44,7 @@ function App() {
             <Route path="contracts" element={<Contracts />} />
             <Route path="meter-readings" element={<MeterReadings />} />
             <Route path="invoices" element={<Invoices />} />
+            <Route path="finance" element={<Finance />} />
             <Route path="notifications" element={<Notifications />} />
             <Route path="settings" element={<Settings />} />
           </Route>
