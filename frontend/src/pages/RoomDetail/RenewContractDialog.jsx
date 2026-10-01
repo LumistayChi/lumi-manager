@@ -1,0 +1,19 @@
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
+import { Label } from "../../components/ui/label";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "../../components/ui/dialog";
+
+export function RenewContractDialog({ renewOpen, setRenewOpen, renewForm, setRenewForm, doRenew }) {
+  return (
+    <Dialog open={!!renewOpen} onOpenChange={(o) => !o && setRenewOpen(null)}>
+      <DialogContent className="bg-white max-w-md">
+        <DialogHeader><DialogTitle>Gia hạn hợp đồng</DialogTitle></DialogHeader>
+        <div className="space-y-3">
+          <div><Label>Ngày hết hạn mới</Label><Input type="date" value={renewForm.new_end_date} onChange={(e) => setRenewForm({ ...renewForm, new_end_date: e.target.value })} /></div>
+          <div><Label>Giá thuê mới (₫)</Label><Input type="number" value={renewForm.new_rent_price} onChange={(e) => setRenewForm({ ...renewForm, new_rent_price: +e.target.value })} /></div>
+        </div>
+        <DialogFooter><Button onClick={doRenew} className="bg-blue-600 hover:bg-blue-700">Lưu gia hạn</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
