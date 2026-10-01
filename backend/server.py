@@ -490,11 +490,49 @@ async def create_meter_reading(rid: str, data: MeterReadingIn, user: dict = Depe
 async def update_meter_reading(mid: str, data: MeterReadingIn, user: dict = Depends(get_current_user)):
     if data.current_reading < data.previous_reading:
         raise HTTPException(400, "Chỉ số cuối kỳ phải >= chỉ số đầu kỳ")
+
+    existing = await db.meter_readings.find_one({"id": mid})
+    if not existing:
+        raise HTTPException(404, "Không tìm thấy bản ghi điện")
+
     room = await db.rooms.find_one({"id": data.room_id})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+
     unit = data.unit_price if data.unit_price is not None else room.get("electricity_price_per_kwh", 3500)
     consumed = data.current_reading - data.previous_reading
     patch = {**data.model_dump(), "consumed_kwh": consumed, "unit_price": unit, "amount": consumed * unit}
     await db.meter_readings.update_one({"id": mid}, {"$set": patch})
+
+    # Nếu sửa chỉ số cuối của một tháng, tự đồng bộ chỉ số đầu của tháng kế tiếp
+    # CHỈ khi tháng kế tiếp vẫn đang dùng đúng chỉ số cuối cũ. Nếu người dùng đã
+    # chỉnh tay chỉ số đầu tháng kế tiếp, hệ thống tôn trọng giá trị đó và không ghi đè.
+    old_current = existing.get("current_reading")
+    if old_current is not None and data.current_reading != old_current:
+        next_meter = await db.meter_readings.find_one(
+            {
+                "room_id": data.room_id,
+                "billing_month": {"$gt": data.billing_month},
+            },
+            sort=[("billing_month", 1)],
+        )
+        if next_meter is not None:
+            next_previous = next_meter.get("previous_reading")
+            if next_previous is not None and abs(float(next_previous) - float(old_current)) < 1e-9:
+                next_current = float(next_meter.get("current_reading", 0))
+                new_previous = float(data.current_reading)
+                if next_current >= new_previous:
+                    next_consumed = next_current - new_previous
+                    next_unit = float(next_meter.get("unit_price", 0))
+                    await db.meter_readings.update_one(
+                        {"id": next_meter["id"]},
+                        {"$set": {
+                            "previous_reading": new_previous,
+                            "consumed_kwh": next_consumed,
+                            "amount": next_consumed * next_unit,
+                        }},
+                    )
+
     return await db.meter_readings.find_one({"id": mid}, {"_id": 0})
 
 @api.delete("/meter-readings/{mid}")
