@@ -181,6 +181,19 @@ class InvoiceGenerateIn(BaseModel):
 class InvoiceStatusIn(BaseModel):
     status: Literal["draft", "issued", "paid", "overdue", "cancelled"]
 
+# Property operating expenses / monthly profit
+ExpenseCategory = Literal[
+    "electricity", "water", "wifi", "repair", "rent",
+    "cleaning", "salary", "tax", "other"
+]
+
+class PropertyExpenseIn(BaseModel):
+    billing_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    category: ExpenseCategory
+    amount: float = Field(ge=0)
+    description: Optional[str] = ""
+    expense_date: Optional[str] = ""
+
 # ------------------- Business helpers -------------------
 async def compute_contract_status(c: dict) -> dict:
     """Add computed fields (days_remaining, display_status) to contract."""
@@ -665,6 +678,141 @@ async def cancel_invoice(iid: str, user: dict = Depends(require_owner)):
         raise HTTPException(400, "Hoá đơn đã thanh toán, chỉ có thể huỷ, không xoá được")
     await db.invoices.update_one({"id": iid}, {"$set": {"status": "cancelled"}})
     return {"ok": True, "cancelled": True}
+
+# ------------------- Property expenses & profitability -------------------
+@api.get("/property-expenses")
+async def list_property_expenses(
+    property_id: Optional[str] = None,
+    billing_month: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    filt = {}
+    if property_id:
+        filt["property_id"] = property_id
+    if billing_month:
+        filt["billing_month"] = billing_month
+    return await db.property_expenses.find(filt, {"_id": 0}).sort([("billing_month", -1), ("expense_date", -1), ("created_at", -1)]).to_list(5000)
+
+
+@api.post("/properties/{pid}/expenses")
+async def create_property_expense(pid: str, data: PropertyExpenseIn, user: dict = Depends(get_current_user)):
+    prop = await db.properties.find_one({"id": pid}, {"_id": 0})
+    if not prop:
+        raise HTTPException(404, "Không tìm thấy căn hộ / nhà trọ")
+    doc = {
+        "id": new_id(),
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "property_id": pid,
+        "created_by": user.get("id"),
+        **data.model_dump(),
+    }
+    if not doc.get("expense_date"):
+        doc["expense_date"] = today().isoformat()
+    await db.property_expenses.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.put("/property-expenses/{eid}")
+async def update_property_expense(eid: str, data: PropertyExpenseIn, user: dict = Depends(get_current_user)):
+    old = await db.property_expenses.find_one({"id": eid})
+    if not old:
+        raise HTTPException(404, "Không tìm thấy khoản chi")
+    patch = {**data.model_dump(), "updated_at": now_iso(), "updated_by": user.get("id")}
+    if not patch.get("expense_date"):
+        patch["expense_date"] = old.get("expense_date") or today().isoformat()
+    await db.property_expenses.update_one({"id": eid}, {"$set": patch})
+    return await db.property_expenses.find_one({"id": eid}, {"_id": 0})
+
+
+@api.delete("/property-expenses/{eid}")
+async def delete_property_expense(eid: str, user: dict = Depends(get_current_user)):
+    result = await db.property_expenses.delete_one({"id": eid})
+    if result.deleted_count == 0:
+        raise HTTPException(404, "Không tìm thấy khoản chi")
+    return {"ok": True}
+
+
+@api.get("/finance/monthly")
+async def monthly_property_finance(billing_month: str, user: dict = Depends(get_current_user)):
+    """Monthly income/expense/profit by property.
+
+    billed_revenue: all non-cancelled invoices for the billing month.
+    paid_revenue: invoices marked paid.
+    operating_profit: billed_revenue - recorded property expenses.
+    cash_profit: paid_revenue - recorded property expenses.
+    """
+    props = await db.properties.find({}, {"_id": 0}).sort("name", 1).to_list(500)
+    rooms = await db.rooms.find({}, {"_id": 0, "id": 1, "property_id": 1}).to_list(5000)
+    room_to_property = {r["id"]: r.get("property_id") for r in rooms}
+
+    invoices = await db.invoices.find(
+        {"billing_month": billing_month, "status": {"$ne": "cancelled"}},
+        {"_id": 0, "room_id": 1, "total_amount": 1, "status": 1},
+    ).to_list(10000)
+    expenses = await db.property_expenses.find(
+        {"billing_month": billing_month}, {"_id": 0}
+    ).to_list(10000)
+
+    invoice_stats = {}
+    for inv in invoices:
+        pid = room_to_property.get(inv.get("room_id"))
+        if not pid:
+            continue
+        stat = invoice_stats.setdefault(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
+        amount = float(inv.get("total_amount") or 0)
+        stat["billed"] += amount
+        stat["invoice_count"] += 1
+        if inv.get("status") == "paid":
+            stat["paid"] += amount
+            stat["paid_count"] += 1
+
+    expense_stats = {}
+    for exp in expenses:
+        pid = exp.get("property_id")
+        stat = expense_stats.setdefault(pid, {"total": 0.0, "count": 0, "by_category": {}})
+        amount = float(exp.get("amount") or 0)
+        stat["total"] += amount
+        stat["count"] += 1
+        category = exp.get("category") or "other"
+        stat["by_category"][category] = stat["by_category"].get(category, 0.0) + amount
+
+    rows = []
+    for prop in props:
+        pid = prop["id"]
+        inv = invoice_stats.get(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
+        exp = expense_stats.get(pid, {"total": 0.0, "count": 0, "by_category": {}})
+        billed = inv["billed"]
+        paid = inv["paid"]
+        total_expense = exp["total"]
+        rows.append({
+            "property_id": pid,
+            "property_name": prop.get("name", ""),
+            "property_address": prop.get("address", ""),
+            "billing_month": billing_month,
+            "billed_revenue": billed,
+            "paid_revenue": paid,
+            "unpaid_revenue": max(0.0, billed - paid),
+            "invoice_count": inv["invoice_count"],
+            "paid_invoice_count": inv["paid_count"],
+            "total_expense": total_expense,
+            "expense_count": exp["count"],
+            "expense_by_category": exp["by_category"],
+            "operating_profit": billed - total_expense,
+            "cash_profit": paid - total_expense,
+        })
+
+    totals = {
+        "billed_revenue": sum(r["billed_revenue"] for r in rows),
+        "paid_revenue": sum(r["paid_revenue"] for r in rows),
+        "unpaid_revenue": sum(r["unpaid_revenue"] for r in rows),
+        "total_expense": sum(r["total_expense"] for r in rows),
+        "operating_profit": sum(r["operating_profit"] for r in rows),
+        "cash_profit": sum(r["cash_profit"] for r in rows),
+    }
+    return {"billing_month": billing_month, "properties": rows, "totals": totals}
+
 
 # ------------------- Notifications -------------------
 @api.get("/notifications")
