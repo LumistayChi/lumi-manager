@@ -9,6 +9,7 @@ import uuid
 import jwt
 import bcrypt
 from datetime import datetime, timezone, timedelta, date
+import calendar
 from typing import List, Optional, Literal
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
 from fastapi.responses import FileResponse
@@ -132,6 +133,9 @@ class RoomIn(BaseModel):
     electricity_price_per_kwh: float = 3500
     water_price_per_person: float = 100000
     service_fee_per_room: float = 100000
+    # Recurring monthly invoice day for this room. Day 31 is clamped to the
+    # last calendar day in shorter months. Default is the 1st of each month.
+    invoice_issue_day: int = Field(default=1, ge=1, le=31)
     status: Literal["available", "occupied", "maintenance", "inactive"] = "available"
     note: Optional[str] = ""
 
@@ -156,11 +160,15 @@ class ContractIn(BaseModel):
     end_date: str
     deposit_amount: float = 0
     rent_price: float = 0
+    # Snapshot of the room's monthly invoice day for this contract term.
+    # It can be changed when a new contract/renewal starts.
+    invoice_issue_day: Optional[int] = Field(default=None, ge=1, le=31)
     note: Optional[str] = ""
 
 class ContractRenewIn(BaseModel):
     new_end_date: str
     new_rent_price: Optional[float] = None
+    new_invoice_issue_day: Optional[int] = Field(default=None, ge=1, le=31)
 
 # Meter reading
 class MeterReadingIn(BaseModel):
@@ -235,6 +243,64 @@ async def active_contract_for_room(room_id: str) -> Optional[dict]:
         {"room_id": room_id, "status": {"$in": ["active"]}},
         {"_id": 0}
     )
+
+def _invoice_date_for_month(billing_month: str, issue_day: int) -> date:
+    """Return the configured monthly issue date, clamping 29-31 in short months."""
+    y, m = map(int, billing_month.split("-"))
+    last_day = calendar.monthrange(y, m)[1]
+    day = min(max(int(issue_day or 1), 1), last_day)
+    return date(y, m, day)
+
+def _previous_billing_month(billing_month: str) -> str:
+    y, m = map(int, billing_month.split("-"))
+    if m == 1:
+        return f"{y - 1}-12"
+    return f"{y}-{m - 1:02d}"
+
+async def contract_for_room_month(room_id: str, billing_month: str) -> Optional[dict]:
+    """Find the latest contract that effectively overlaps a billing month."""
+    first, last = _month_bounds(billing_month)
+    candidates = await db.contracts.find(
+        {
+            "room_id": room_id,
+            "start_date": {"$lte": last},
+            "end_date": {"$gte": first},
+            "status": {"$in": ["active", "terminated"]},
+        },
+        {"_id": 0},
+    ).sort([("start_date", -1), ("created_at", -1)]).to_list(50)
+    for contract in candidates:
+        effective_end = contract.get("end_date", last)
+        if contract.get("status") == "terminated" and contract.get("terminated_at"):
+            effective_end = min(effective_end, contract["terminated_at"][:10])
+        if effective_end >= first:
+            return contract
+    return None
+
+async def room_invoice_schedule(room_id: str, billing_month: str) -> dict:
+    """Resolve invoice schedule from the contract term, falling back to room default."""
+    room = await db.rooms.find_one({"id": room_id}, {"_id": 0})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    contract = await contract_for_room_month(room_id, billing_month)
+    issue_day = (contract or {}).get("invoice_issue_day") or room.get("invoice_issue_day") or 1
+    issue_date = _invoice_date_for_month(billing_month, issue_day)
+    # For the first contract month, never require an invoice before the contract starts.
+    if contract and contract.get("start_date", "")[:7] == billing_month:
+        try:
+            contract_start = datetime.strptime(contract["start_date"], "%Y-%m-%d").date()
+            if contract_start > issue_date:
+                issue_date = contract_start
+        except (ValueError, TypeError):
+            pass
+    due_date = issue_date + timedelta(days=5)
+    return {
+        "room": room,
+        "contract": contract,
+        "invoice_issue_day": int(issue_day),
+        "scheduled_issue_date": issue_date.isoformat(),
+        "default_due_date": due_date.isoformat(),
+    }
 
 # ------------------- Auth -------------------
 @api.post("/auth/register")
@@ -328,7 +394,18 @@ async def create_room(pid: str, data: RoomIn, user: dict = Depends(get_current_u
 
 @api.put("/rooms/{rid}")
 async def update_room(rid: str, data: RoomIn, user: dict = Depends(get_current_user)):
-    await db.rooms.update_one({"id": rid}, {"$set": data.model_dump()})
+    previous = await db.rooms.find_one({"id": rid}, {"_id": 0})
+    if not previous:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    payload = data.model_dump()
+    await db.rooms.update_one({"id": rid}, {"$set": payload})
+    # Editing the room's invoice day from Room Management also changes the
+    # current active contract's billing day. Historic issued invoices are untouched.
+    if int(previous.get("invoice_issue_day") or 1) != int(data.invoice_issue_day):
+        await db.contracts.update_one(
+            {"room_id": rid, "status": "active"},
+            {"$set": {"invoice_issue_day": int(data.invoice_issue_day)}},
+        )
     return await db.rooms.find_one({"id": rid}, {"_id": 0})
 
 @api.delete("/rooms/{rid}")
@@ -402,11 +479,19 @@ async def create_contract(data: ContractIn, user: dict = Depends(get_current_use
     if existing:
         raise HTTPException(400, "Phòng này đã có hợp đồng còn hiệu lực. Hãy kết thúc hợp đồng cũ trước.")
     code = data.contract_code or f"HD-{int(datetime.now().timestamp())}"
+    room = await db.rooms.find_one({"id": data.room_id}, {"_id": 0})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    contract_payload = data.model_dump()
+    contract_payload["invoice_issue_day"] = int(data.invoice_issue_day or room.get("invoice_issue_day") or 1)
     doc = {"id": new_id(), "created_at": now_iso(), "status": "active",
-           **data.model_dump(), "contract_code": code}
+           **contract_payload, "contract_code": code}
     await db.contracts.insert_one(doc)
-    # Mark room occupied + link tenants
-    await db.rooms.update_one({"id": data.room_id}, {"$set": {"status": "occupied"}})
+    # The room screen always reflects the invoice day of the current contract term.
+    await db.rooms.update_one({"id": data.room_id}, {"$set": {
+        "status": "occupied",
+        "invoice_issue_day": contract_payload["invoice_issue_day"],
+    }})
     if data.tenant_ids:
         await db.tenants.update_many(
             {"id": {"$in": data.tenant_ids}},
@@ -419,7 +504,12 @@ async def update_contract(cid: str, data: ContractIn, user: dict = Depends(get_c
     c = await db.contracts.find_one({"id": cid})
     if not c:
         raise HTTPException(404, "Không tìm thấy hợp đồng")
-    await db.contracts.update_one({"id": cid}, {"$set": data.model_dump()})
+    payload = data.model_dump()
+    room = await db.rooms.find_one({"id": data.room_id}, {"_id": 0})
+    payload["invoice_issue_day"] = int(data.invoice_issue_day or (room or {}).get("invoice_issue_day") or 1)
+    await db.contracts.update_one({"id": cid}, {"$set": payload})
+    if c.get("status") == "active":
+        await db.rooms.update_one({"id": data.room_id}, {"$set": {"invoice_issue_day": payload["invoice_issue_day"]}})
     if data.tenant_ids:
         await db.tenants.update_many(
             {"id": {"$in": data.tenant_ids}},
@@ -430,10 +520,16 @@ async def update_contract(cid: str, data: ContractIn, user: dict = Depends(get_c
 
 @api.post("/contracts/{cid}/renew")
 async def renew_contract(cid: str, data: ContractRenewIn, user: dict = Depends(get_current_user)):
-    patch = {"end_date": data.new_end_date, "status": "active"}
+    current = await db.contracts.find_one({"id": cid}, {"_id": 0})
+    if not current:
+        raise HTTPException(404, "Không tìm thấy hợp đồng")
+    room = await db.rooms.find_one({"id": current["room_id"]}, {"_id": 0})
+    issue_day = int(data.new_invoice_issue_day or current.get("invoice_issue_day") or (room or {}).get("invoice_issue_day") or 1)
+    patch = {"end_date": data.new_end_date, "status": "active", "invoice_issue_day": issue_day}
     if data.new_rent_price is not None:
         patch["rent_price"] = data.new_rent_price
     await db.contracts.update_one({"id": cid}, {"$set": patch})
+    await db.rooms.update_one({"id": current["room_id"]}, {"$set": {"invoice_issue_day": issue_day}})
     doc = await db.contracts.find_one({"id": cid}, {"_id": 0})
     return await compute_contract_status(doc)
 
@@ -719,7 +815,7 @@ async def preview_invoice(room_id: str, billing_month: str, extra_amount: float 
         raise HTTPException(404, "Không tìm thấy phòng")
     meter = await db.meter_readings.find_one({"room_id": room_id, "billing_month": billing_month})
     tenants_count = await active_tenant_count(room_id)
-    contract = await active_contract_for_room(room_id)
+    contract = await contract_for_room_month(room_id, billing_month)
     room_rent = contract.get("rent_price") if contract else room.get("rent_price", 0)
     water_price = room.get("water_price_per_person", 0)
     water_amount = tenants_count * water_price
@@ -732,9 +828,13 @@ async def preview_invoice(room_id: str, billing_month: str, extra_amount: float 
     current_charges = max(0.0, subtotal + final_extra - final_disc)
     previous_debt, debt_source = await _previous_invoice_debt(room_id, billing_month)
     total = current_charges + previous_debt
+    schedule = await room_invoice_schedule(room_id, billing_month)
     dup = await db.invoices.find_one({"room_id": room_id, "billing_month": billing_month,
                                      "status": {"$ne": "cancelled"}})
     return {
+        "invoice_issue_day": schedule["invoice_issue_day"],
+        "scheduled_issue_date": schedule["scheduled_issue_date"],
+        "default_due_date": schedule["default_due_date"],
         "room_rent": room_rent, "service_amount": service_amount,
         "water_price_per_person": water_price, "tenants_count": tenants_count,
         "water_amount": water_amount,
@@ -770,7 +870,7 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     water_amount = tenants_count * room.get("water_price_per_person", 0)
     service_amount = room.get("service_fee_per_room", 0)
     room_rent = room.get("rent_price", 0)
-    contract = await active_contract_for_room(data.room_id)
+    contract = await contract_for_room_month(data.room_id, data.billing_month)
     if contract:
         room_rent = contract.get("rent_price", room_rent)
     subtotal = room_rent + electricity_amount + water_amount + service_amount
@@ -780,10 +880,13 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     current_charges = max(0.0, subtotal + final_extra - final_disc)
     previous_debt, debt_source = await _previous_invoice_debt(data.room_id, data.billing_month)
     total = current_charges + previous_debt
+    schedule = await room_invoice_schedule(data.room_id, data.billing_month)
     doc = {
         "id": new_id(), "created_at": now_iso(),
         "room_id": data.room_id, "contract_id": contract["id"] if contract else None,
         "billing_month": data.billing_month,
+        "invoice_issue_day": schedule["invoice_issue_day"],
+        "scheduled_issue_date": schedule["scheduled_issue_date"],
         "room_rent": room_rent,
         "electricity_amount": electricity_amount,
         "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
@@ -827,10 +930,14 @@ async def update_invoice_status(iid: str, data: InvoiceStatusIn, user: dict = De
 
     if data.status == "issued" and not inv.get("issued_at"):
         issued_at = now_iso()
-        issued_date = datetime.fromisoformat(issued_at.replace("Z", "+00:00")).date()
         patch["issued_at"] = issued_at
+        schedule = await room_invoice_schedule(inv["room_id"], inv["billing_month"])
+        patch["invoice_issue_day"] = schedule["invoice_issue_day"]
+        patch["scheduled_issue_date"] = schedule["scheduled_issue_date"]
         if not inv.get("due_date"):
-            patch["due_date"] = (issued_date + timedelta(days=5)).isoformat()
+            # Default due date follows the room/contract billing cycle: issue date + 5 days.
+            # Users can still manually adjust due_date after issuance.
+            patch["due_date"] = schedule["default_due_date"]
 
         # Recheck previous debt at the moment the invoice is actually issued.
         previous_debt, debt_source = await _previous_invoice_debt(inv["room_id"], inv["billing_month"])
@@ -1291,26 +1398,24 @@ async def get_alerts(user: dict = Depends(get_current_user)):
     today_date = today()
     today_str = today_date.isoformat()
 
-    # Missing invoice alerts based on the configured monthly issue schedule.
-    schedules = await db.invoice_schedules.find({"issue_date": {"$lte": today_str}}, {"_id": 0}).to_list(5000)
+    # Missing invoice alerts use each room's recurring invoice day (default day 1).
+    # The contract term may override the room day. We check the current and
+    # immediately previous cycle so an invoice missed at month-end does not disappear.
     missing_invoices = []
-    for schedule in schedules:
-        pid = schedule.get("property_id")
-        month = schedule.get("billing_month")
-        first, last = _month_bounds(month)
-        prop = await db.properties.find_one({"id": pid}, {"_id": 0})
+    current_month = today_date.strftime("%Y-%m")
+    candidate_months = [current_month, _previous_billing_month(current_month)]
+    rooms = await db.rooms.find({"status": {"$ne": "inactive"}}, {"_id": 0}).to_list(5000)
+    for room in rooms:
+        prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0})
         if not prop or prop.get("status") == "inactive":
             continue
-        rooms = await db.rooms.find({"property_id": pid, "status": {"$ne": "inactive"}}, {"_id": 0}).to_list(1000)
-        for room in rooms:
-            # A room is billable for the month if a contract overlaps that month.
-            contract = await db.contracts.find_one({
-                "room_id": room["id"],
-                "start_date": {"$lte": last},
-                "end_date": {"$gte": first},
-                "status": {"$in": ["active", "terminated"]},
-            }, {"_id": 0})
+        for month in candidate_months:
+            contract = await contract_for_room_month(room["id"], month)
             if not contract:
+                continue
+            schedule = await room_invoice_schedule(room["id"], month)
+            issue_date = datetime.strptime(schedule["scheduled_issue_date"], "%Y-%m-%d").date()
+            if issue_date > today_date:
                 continue
             issued = await db.invoices.find_one({
                 "room_id": room["id"],
@@ -1324,19 +1429,20 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                 "billing_month": month,
                 "status": "draft",
             }, {"_id": 0})
-            issue_date = datetime.strptime(schedule["issue_date"], "%Y-%m-%d").date()
             missing_invoices.append({
-                "property_id": pid,
+                "property_id": room.get("property_id"),
                 "property_name": prop.get("name", ""),
                 "room_id": room["id"],
                 "room_name": room.get("room_name", "—"),
                 "billing_month": month,
-                "issue_date": schedule["issue_date"],
+                "invoice_issue_day": schedule["invoice_issue_day"],
+                "issue_date": schedule["scheduled_issue_date"],
+                "default_due_date": schedule["default_due_date"],
                 "days_late": max(0, (today_date - issue_date).days),
                 "draft_invoice_id": draft.get("id") if draft else None,
                 "has_draft": bool(draft),
             })
-    missing_invoices.sort(key=lambda x: (-x["days_late"], x["property_name"], x["room_name"]))
+    missing_invoices.sort(key=lambda x: (-x["days_late"], x["property_name"], x["room_name"], x["billing_month"]))
 
     # Payment overdue alerts use due_date, not billing month.
     invs = await db.invoices.find(
@@ -1351,13 +1457,17 @@ async def get_alerts(user: dict = Depends(get_current_user)):
         if await _active_carry_target(inv):
             continue
         due_date_raw = inv.get("due_date")
-        # Backfill invoices that were issued before this feature existed.
+        # Backfill invoices issued before room-level billing schedules existed.
         if not due_date_raw and inv.get("issued_at"):
             try:
-                issued_date = datetime.fromisoformat(inv["issued_at"].replace("Z", "+00:00")).date()
-                due_date_raw = (issued_date + timedelta(days=5)).isoformat()
+                if inv.get("scheduled_issue_date"):
+                    issue_date = datetime.strptime(inv["scheduled_issue_date"], "%Y-%m-%d").date()
+                    due_date_raw = (issue_date + timedelta(days=5)).isoformat()
+                else:
+                    schedule = await room_invoice_schedule(inv["room_id"], inv["billing_month"])
+                    due_date_raw = schedule["default_due_date"]
                 await db.invoices.update_one({"id": inv["id"]}, {"$set": {"due_date": due_date_raw}})
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, HTTPException):
                 due_date_raw = None
         if not due_date_raw:
             continue
@@ -1582,7 +1692,7 @@ async def seed_rooms(p1, p2):
                 "property_id": prop["id"], "room_name": f"P{i:02d}",
                 "rent_price": rent, "electricity_price_per_kwh": 3500,
                 "water_price_per_person": 100000, "service_fee_per_room": 100000,
-                "status": "available", "note": ""
+                "invoice_issue_day": 1, "status": "available", "note": ""
             })
     await db.rooms.insert_many(rooms_data)
     return rooms_data
@@ -1631,7 +1741,8 @@ async def seed_contracts(occupied_rooms, tenants):
             "room_id": r["id"], "contract_code": f"HD-2025-{i+1:03d}",
             "tenant_ids": tids, "start_date": "2025-09-01",
             "end_date": end_dates[i], "deposit_amount": r["rent_price"],
-            "rent_price": r["rent_price"], "status": "active", "note": "",
+            "rent_price": r["rent_price"], "invoice_issue_day": r.get("invoice_issue_day", 1),
+            "status": "active", "note": "",
         })
     await db.contracts.insert_many(contracts)
     return contracts
@@ -1703,6 +1814,19 @@ async def seed_notifications(contracts, occupied_rooms):
             })
 
 
+async def backfill_room_invoice_days():
+    """One-time-compatible defaults for data created before room billing cycles existed."""
+    await db.rooms.update_many(
+        {"invoice_issue_day": {"$exists": False}},
+        {"$set": {"invoice_issue_day": 1}},
+    )
+    contracts = await db.contracts.find({"invoice_issue_day": {"$exists": False}}, {"_id": 0}).to_list(10000)
+    for contract in contracts:
+        room = await db.rooms.find_one({"id": contract.get("room_id")}, {"_id": 0})
+        issue_day = int((room or {}).get("invoice_issue_day") or 1)
+        await db.contracts.update_one({"id": contract["id"]}, {"$set": {"invoice_issue_day": issue_day}})
+
+
 async def seed_data():
     await seed_users()
     await migrate_schema_if_needed()
@@ -1729,6 +1853,7 @@ async def seed_data():
 @app.on_event("startup")
 async def startup():
     await seed_data()
+    await backfill_room_invoice_days()
     await _backfill_invoice_payment_fields()
 
 @app.on_event("shutdown")
