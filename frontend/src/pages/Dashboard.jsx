@@ -1,7 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, fmtVND } from "../lib/api";
-import { Building2, DoorOpen, Users, Receipt, AlertCircle, ArrowRight, Clock, AlertTriangle, FileWarning, CalendarClock } from "lucide-react";
+import {
+  Building2,
+  DoorOpen,
+  Users,
+  Receipt,
+  AlertCircle,
+  Clock,
+  AlertTriangle,
+  FileWarning,
+  CalendarClock,
+  CircleDollarSign,
+  CheckCircle2,
+} from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 
 const Stat = ({ icon: Icon, label, value, hint, color }) => (
@@ -15,19 +27,51 @@ const Stat = ({ icon: Icon, label, value, hint, color }) => (
   </div>
 );
 
+const AlertCounter = ({ icon: Icon, label, count, tone, testId }) => {
+  const tones = {
+    sky: "border-sky-200 bg-sky-50 text-sky-800",
+    orange: "border-orange-200 bg-orange-50 text-orange-800",
+    amber: "border-amber-200 bg-amber-50 text-amber-800",
+    rose: "border-rose-200 bg-rose-50 text-rose-800",
+  };
+  return (
+    <div className={`rounded-2xl border p-4 ${tones[tone]}`} data-testid={testId}>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Icon className="h-4 w-4 shrink-0" />
+          <div className="text-xs font-semibold leading-tight">{label}</div>
+        </div>
+        <div className="font-display text-2xl font-extrabold font-mono-tabular">{count}</div>
+      </div>
+    </div>
+  );
+};
+
 export default function Dashboard() {
   const [s, setS] = useState(null);
-  const [alerts, setAlerts] = useState({ expiring_contracts: [], missing_invoices: [], overdue_invoices: [] });
+  const [alerts, setAlerts] = useState({
+    expiring_contracts: [],
+    invoice_issue_due_today: [],
+    invoice_issue_overdue: [],
+    payment_due_today: [],
+    payment_overdue: [],
+  });
 
   const load = useCallback(() => {
     api.get("/dashboard/summary").then(({ data }) => setS(data));
-    api.get("/alerts").then(({ data }) => setAlerts(data));
+    api.get("/alerts").then(({ data }) => setAlerts((prev) => ({ ...prev, ...data })));
   }, []);
+
   useEffect(() => { load(); }, [load]);
 
   if (!s) return <div className="text-slate-500">Đang tải...</div>;
+
   const chart = (s.monthly || []).map((m) => ({ month: m.month, "Tổng": m.total, "Đã thu": m.paid }));
-  const hasAlerts = alerts.expiring_contracts.length > 0 || alerts.missing_invoices.length > 0 || alerts.overdue_invoices.length > 0;
+  const issueDueToday = alerts.invoice_issue_due_today || [];
+  const issueOverdue = alerts.invoice_issue_overdue || [];
+  const paymentDueToday = alerts.payment_due_today || [];
+  const paymentOverdue = alerts.payment_overdue || alerts.overdue_invoices || [];
+  const invoiceAlertCount = issueDueToday.length + issueOverdue.length + paymentDueToday.length + paymentOverdue.length;
 
   return (
     <div className="space-y-6" data-testid="dashboard-page">
@@ -36,80 +80,140 @@ export default function Dashboard() {
         <p className="text-sm text-slate-500 mt-1">Chào mừng trở lại! Dưới đây là tình hình hôm nay.</p>
       </div>
 
-      {hasAlerts && (
-        <div className="grid lg:grid-cols-3 gap-4" data-testid="alerts-section">
-          {alerts.expiring_contracts.length > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5">
-              <div className="flex items-center gap-2 mb-3">
-                <AlertTriangle className="h-5 w-5 text-amber-700" />
-                <h3 className="font-display font-bold text-amber-900">Hợp đồng sắp hết hạn <span className="font-mono-tabular">({alerts.expiring_contracts.length})</span></h3>
-              </div>
-              <div className="space-y-2">
-                {alerts.expiring_contracts.map((c) => (
-                  <Link key={c.contract_id} to={`/app/rooms/${c.room_id}`} className="flex items-center gap-3 p-2.5 rounded-lg bg-white hover:bg-amber-100/50 border border-amber-100 transition-colors" data-testid={`alert-contract-${c.contract_id}`}>
-                    <div className="h-9 w-9 rounded-lg bg-amber-100 grid place-items-center shrink-0">
-                      <Clock className="h-4 w-4 text-amber-700" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-semibold truncate">Phòng {c.room_name} · {c.property_name}</div>
-                      <div className="text-[11px] text-slate-500 truncate">{c.tenant_names.join(", ") || "—"} · HĐ {c.contract_code}</div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="font-display font-extrabold text-amber-700 font-mono-tabular text-lg leading-none">{c.days_remaining}d</div>
-                      <div className="text-[10px] text-slate-500 font-mono-tabular">{c.end_date}</div>
-                    </div>
-                  </Link>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {alerts.missing_invoices.length > 0 && (
-            <div className="bg-sky-50 border border-sky-200 rounded-2xl p-5">
-              <div className="flex items-center gap-2 mb-3">
-                <CalendarClock className="h-5 w-5 text-sky-700" />
-                <h3 className="font-display font-bold text-sky-900">Chưa phát hành hoá đơn <span className="font-mono-tabular">({alerts.missing_invoices.length})</span></h3>
-              </div>
-              <div className="space-y-2 max-h-72 overflow-auto pr-1">
-                {alerts.missing_invoices.map((inv, idx) => (
-                  <Link key={`${inv.room_id}-${inv.billing_month}-${idx}`} to="/app/invoices" className="flex items-center gap-3 p-2.5 rounded-lg bg-white hover:bg-sky-100/50 border border-sky-100 transition-colors">
-                    <div className="h-9 w-9 rounded-lg bg-sky-100 grid place-items-center shrink-0">
-                      <CalendarClock className="h-4 w-4 text-sky-700" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
-                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · lịch phòng {inv.issue_date}{inv.has_draft ? " · đã có bản nháp" : ""}</div>
-                    </div>
-                    <div className="font-mono-tabular font-bold text-sky-700 text-xs shrink-0">{inv.days_late === 0 ? "Hôm nay" : `+${inv.days_late} ngày`}</div>
-                  </Link>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {alerts.overdue_invoices.length > 0 && (
-            <div className="bg-rose-50 border border-rose-200 rounded-2xl p-5">
-              <div className="flex items-center gap-2 mb-3">
-                <FileWarning className="h-5 w-5 text-rose-700" />
-                <h3 className="font-display font-bold text-rose-900">Hoá đơn quá hạn <span className="font-mono-tabular">({alerts.overdue_invoices.length})</span></h3>
-              </div>
-              <div className="space-y-2">
-                {alerts.overdue_invoices.map((inv) => (
-                  <Link key={inv.invoice_id} to="/app/invoices" className="flex items-center gap-3 p-2.5 rounded-lg bg-white hover:bg-rose-100/50 border border-rose-100 transition-colors" data-testid={`alert-invoice-${inv.invoice_id}`}>
-                    <div className="h-9 w-9 rounded-lg bg-rose-100 grid place-items-center shrink-0">
-                      <Receipt className="h-4 w-4 text-rose-700" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
-                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · hạn thu {inv.due_date} · trễ {inv.days_overdue} ngày</div>
-                    </div>
-                    <div className="font-mono-tabular font-bold text-rose-700 text-sm shrink-0">{fmtVND(inv.outstanding_amount ?? inv.total_amount)}</div>
-                  </Link>
-                ))}
-              </div>
+      {/* Invoice & collection alert center: always visible so users know the feature is active. */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-5" data-testid="billing-alert-center">
+        <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+          <div>
+            <h2 className="font-display font-bold text-lg">Cảnh báo hóa đơn & thu tiền</h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Theo lịch riêng của từng phòng · ngày hệ thống {alerts.as_of_date || "—"} {alerts.timezone ? `(${alerts.timezone})` : ""}
+            </p>
+          </div>
+          {invoiceAlertCount === 0 && (
+            <div className="inline-flex items-center gap-2 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1.5 text-xs font-semibold text-emerald-700">
+              <CheckCircle2 className="h-4 w-4" /> Không có cảnh báo cần xử lý
             </div>
           )}
         </div>
+
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+          <AlertCounter icon={CalendarClock} label="Đến ngày xuất HĐ" count={issueDueToday.length} tone="sky" testId="count-invoice-issue-due" />
+          <AlertCounter icon={FileWarning} label="Quá hạn xuất HĐ" count={issueOverdue.length} tone="orange" testId="count-invoice-issue-overdue" />
+          <AlertCounter icon={CircleDollarSign} label="Đến hạn thu tiền" count={paymentDueToday.length} tone="amber" testId="count-payment-due" />
+          <AlertCounter icon={AlertTriangle} label="Quá hạn thu tiền" count={paymentOverdue.length} tone="rose" testId="count-payment-overdue" />
+        </div>
+
+        {invoiceAlertCount > 0 && (
+          <div className="grid lg:grid-cols-2 gap-4 mt-5">
+            {issueDueToday.length > 0 && (
+              <div className="bg-sky-50 border border-sky-200 rounded-2xl p-5" data-testid="invoice-issue-due-list">
+                <div className="flex items-center gap-2 mb-3">
+                  <CalendarClock className="h-5 w-5 text-sky-700" />
+                  <h3 className="font-display font-bold text-sky-900">Đến ngày xuất hóa đơn <span className="font-mono-tabular">({issueDueToday.length})</span></h3>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-auto pr-1">
+                  {issueDueToday.map((inv, idx) => (
+                    <Link key={`${inv.room_id}-${inv.billing_month}-${idx}`} to="/app/invoices" className="flex items-center gap-3 p-3 rounded-xl bg-white hover:bg-sky-100/60 border border-sky-100 transition-colors">
+                      <div className="h-9 w-9 rounded-lg bg-sky-100 grid place-items-center shrink-0"><CalendarClock className="h-4 w-4 text-sky-700" /></div>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
+                        <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · phải phát hành hôm nay {inv.issue_date}{inv.has_draft ? " · đã có bản nháp" : ""}</div>
+                      </div>
+                      <div className="text-xs font-bold text-sky-700 shrink-0">Hôm nay</div>
+                    </Link>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {issueOverdue.length > 0 && (
+              <div className="bg-orange-50 border border-orange-200 rounded-2xl p-5" data-testid="invoice-issue-overdue-list">
+                <div className="flex items-center gap-2 mb-3">
+                  <FileWarning className="h-5 w-5 text-orange-700" />
+                  <h3 className="font-display font-bold text-orange-900">Quá hạn xuất hóa đơn <span className="font-mono-tabular">({issueOverdue.length})</span></h3>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-auto pr-1">
+                  {issueOverdue.map((inv, idx) => (
+                    <Link key={`${inv.room_id}-${inv.billing_month}-${idx}`} to="/app/invoices" className="flex items-center gap-3 p-3 rounded-xl bg-white hover:bg-orange-100/60 border border-orange-100 transition-colors">
+                      <div className="h-9 w-9 rounded-lg bg-orange-100 grid place-items-center shrink-0"><FileWarning className="h-4 w-4 text-orange-700" /></div>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
+                        <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · lịch xuất {inv.issue_date}{inv.has_draft ? " · đã có bản nháp" : ""}</div>
+                      </div>
+                      <div className="text-xs font-bold text-orange-700 shrink-0">Trễ {inv.days_late} ngày</div>
+                    </Link>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {paymentDueToday.length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5" data-testid="payment-due-list">
+                <div className="flex items-center gap-2 mb-3">
+                  <CircleDollarSign className="h-5 w-5 text-amber-700" />
+                  <h3 className="font-display font-bold text-amber-900">Đến hạn thu tiền hôm nay <span className="font-mono-tabular">({paymentDueToday.length})</span></h3>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-auto pr-1">
+                  {paymentDueToday.map((inv) => (
+                    <Link key={inv.invoice_id} to="/app/invoices" className="flex items-center gap-3 p-3 rounded-xl bg-white hover:bg-amber-100/60 border border-amber-100 transition-colors">
+                      <div className="h-9 w-9 rounded-lg bg-amber-100 grid place-items-center shrink-0"><Receipt className="h-4 w-4 text-amber-700" /></div>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
+                        <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · hạn thu hôm nay {inv.due_date}</div>
+                      </div>
+                      <div className="font-mono-tabular font-bold text-amber-700 text-sm shrink-0">{fmtVND(inv.outstanding_amount ?? inv.total_amount)}</div>
+                    </Link>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {paymentOverdue.length > 0 && (
+              <div className="bg-rose-50 border border-rose-200 rounded-2xl p-5" data-testid="payment-overdue-list">
+                <div className="flex items-center gap-2 mb-3">
+                  <AlertTriangle className="h-5 w-5 text-rose-700" />
+                  <h3 className="font-display font-bold text-rose-900">Quá hạn thu tiền <span className="font-mono-tabular">({paymentOverdue.length})</span></h3>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-auto pr-1">
+                  {paymentOverdue.map((inv) => (
+                    <Link key={inv.invoice_id} to="/app/invoices" className="flex items-center gap-3 p-3 rounded-xl bg-white hover:bg-rose-100/60 border border-rose-100 transition-colors" data-testid={`alert-invoice-${inv.invoice_id}`}>
+                      <div className="h-9 w-9 rounded-lg bg-rose-100 grid place-items-center shrink-0"><Receipt className="h-4 w-4 text-rose-700" /></div>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
+                        <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · hạn thu {inv.due_date} · trễ {inv.days_overdue} ngày</div>
+                      </div>
+                      <div className="font-mono-tabular font-bold text-rose-700 text-sm shrink-0">{fmtVND(inv.outstanding_amount ?? inv.total_amount)}</div>
+                    </Link>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {alerts.expiring_contracts?.length > 0 && (
+        <section className="bg-amber-50 border border-amber-200 rounded-2xl p-5" data-testid="contract-alerts-section">
+          <div className="flex items-center gap-2 mb-3">
+            <AlertTriangle className="h-5 w-5 text-amber-700" />
+            <h3 className="font-display font-bold text-amber-900">Hợp đồng sắp hết hạn <span className="font-mono-tabular">({alerts.expiring_contracts.length})</span></h3>
+          </div>
+          <div className="grid lg:grid-cols-2 gap-2">
+            {alerts.expiring_contracts.map((c) => (
+              <Link key={c.contract_id} to={`/app/rooms/${c.room_id}`} className="flex items-center gap-3 p-2.5 rounded-lg bg-white hover:bg-amber-100/50 border border-amber-100 transition-colors" data-testid={`alert-contract-${c.contract_id}`}>
+                <div className="h-9 w-9 rounded-lg bg-amber-100 grid place-items-center shrink-0"><Clock className="h-4 w-4 text-amber-700" /></div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-semibold truncate">Phòng {c.room_name} · {c.property_name}</div>
+                  <div className="text-[11px] text-slate-500 truncate">{c.tenant_names.join(", ") || "—"} · HĐ {c.contract_code}</div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="font-display font-extrabold text-amber-700 font-mono-tabular text-lg leading-none">{c.days_remaining}d</div>
+                  <div className="text-[10px] text-slate-500 font-mono-tabular">{c.end_date}</div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        </section>
       )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
