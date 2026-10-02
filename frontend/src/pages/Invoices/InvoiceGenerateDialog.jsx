@@ -45,6 +45,12 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
               )}
               {preview.manual_extra > 0 && <div className="flex justify-between"><span>Phụ phí (nhập tay)</span><b className="font-mono-tabular">+{fmtVND(preview.manual_extra)}</b></div>}
               {preview.manual_discount > 0 && <div className="flex justify-between"><span>Giảm trừ (nhập tay)</span><b className="font-mono-tabular text-rose-600">-{fmtVND(preview.manual_discount)}</b></div>}
+              {preview.previous_debt_amount > 0 && (
+                <div className="flex justify-between rounded-lg bg-rose-50 border border-rose-200 px-2 py-1.5 text-rose-800">
+                  <span>Nợ kỳ trước{preview.previous_debt_billing_month ? ` (${preview.previous_debt_billing_month})` : ""}</span>
+                  <b className="font-mono-tabular">+{fmtVND(preview.previous_debt_amount)}</b>
+                </div>
+              )}
               <div className="pt-2 mt-1 border-t border-blue-200 flex justify-between items-center">
                 <span className="font-bold">TỔNG CỘNG</span>
                 <b className="font-display text-xl text-blue-700 font-mono-tabular" data-testid="preview-total">{fmtVND(preview.total_amount)}</b>
