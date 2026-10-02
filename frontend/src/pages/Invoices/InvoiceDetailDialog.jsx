@@ -49,7 +49,8 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
             )}
             <div className="flex justify-between"><span className="text-slate-500">Phòng</span><b>{roomMap[viewInv.room_id]?.room_name}</b></div>
             <div className="flex justify-between"><span className="text-slate-500">Tháng</span><b className="font-mono-tabular">{viewInv.billing_month}</b></div>
-            <div className="flex justify-between"><span className="text-slate-500">Ngày phát hành</span><b className="font-mono-tabular">{viewInv.issued_at?.slice(0, 10) || "Chưa phát hành"}</b></div>
+            <div className="flex justify-between"><span className="text-slate-500">Lịch xuất của phòng</span><b className="font-mono-tabular">{viewInv.scheduled_issue_date || "—"}</b></div>
+            <div className="flex justify-between"><span className="text-slate-500">Ngày phát hành thực tế</span><b className="font-mono-tabular">{viewInv.issued_at?.slice(0, 10) || "Chưa phát hành"}</b></div>
             {(viewInv.status === "issued" || viewInv.status === "overdue" || viewInv.status === "paid") && (
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <Label>Ngày tới hạn thu tiền</Label>
@@ -57,7 +58,7 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
                   <Input
                     type="date"
                     value={dueDate}
-                    min={viewInv.issued_at?.slice(0, 10) || undefined}
+                    min={viewInv.issued_at?.slice(0, 10) || viewInv.scheduled_issue_date || undefined}
                     onChange={(e) => setDueDate(e.target.value)}
                     disabled={viewInv.status === "paid" || viewInv.status === "cancelled"}
                   />
@@ -67,7 +68,7 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
                     </Button>
                   )}
                 </div>
-                <p className="text-[11px] text-slate-500 mt-1">Mặc định sau 5 ngày kể từ ngày phát hành; có thể điều chỉnh.</p>
+                <p className="text-[11px] text-slate-500 mt-1">Mặc định = lịch xuất hoá đơn của phòng/kỳ hợp đồng + 5 ngày; vẫn có thể điều chỉnh riêng cho hoá đơn này.</p>
               </div>
             )}
             <div className="border-t border-slate-100 pt-2 space-y-1">

@@ -28,6 +28,9 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
           {preview && (
             <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-1.5 text-sm" data-testid="invoice-preview">
               <div className="font-semibold text-blue-900 text-xs uppercase tracking-wider mb-1">Dự kiến tính tự động</div>
+              <div className="rounded-lg bg-white/80 border border-blue-100 px-2 py-1.5 mb-2 text-xs text-slate-600">
+                Lịch phòng: xuất <b>{preview.scheduled_issue_date}</b> · hạn mặc định <b>{preview.default_due_date}</b>
+              </div>
               <div className="flex justify-between"><span>Tiền thuê</span><b className="font-mono-tabular">{fmtVND(preview.room_rent)}</b></div>
               <div className="flex justify-between"><span>Tiền điện ({preview.electricity_consumed_kwh} kWh × {fmtVND(preview.electricity_unit_price)})</span><b className="font-mono-tabular">{fmtVND(preview.electricity_amount)}</b></div>
               <div className="flex justify-between"><span>Tiền nước (<b data-testid="preview-tenants">{preview.tenants_count} người</b> × {fmtVND(preview.water_price_per_person)})</span><b className="font-mono-tabular text-cyan-700">{fmtVND(preview.water_amount)}</b></div>
