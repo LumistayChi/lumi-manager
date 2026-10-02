@@ -103,7 +103,7 @@ export default function Dashboard() {
                       <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
                       <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · hạn thu {inv.due_date} · trễ {inv.days_overdue} ngày</div>
                     </div>
-                    <div className="font-mono-tabular font-bold text-rose-700 text-sm shrink-0">{fmtVND(inv.total_amount)}</div>
+                    <div className="font-mono-tabular font-bold text-rose-700 text-sm shrink-0">{fmtVND(inv.outstanding_amount ?? inv.total_amount)}</div>
                   </Link>
                 ))}
               </div>

@@ -6,6 +6,7 @@ import { InvoiceFilters } from "./Invoices/InvoiceFilters";
 import { InvoiceTable } from "./Invoices/InvoiceTable";
 import { InvoiceDetailDialog } from "./Invoices/InvoiceDetailDialog";
 import { InvoiceSchedulePanel } from "./Invoices/InvoiceSchedulePanel";
+import { InvoicePaymentDialog } from "./Invoices/InvoicePaymentDialog";
 
 const STATUS = {
   draft: { label: "Nháp", cls: "bg-slate-100 text-slate-600" },
@@ -29,6 +30,7 @@ export default function Invoices() {
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterProperty, setFilterProperty] = useState("all");
   const [viewInv, setViewInv] = useState(null);
+  const [payInv, setPayInv] = useState(null);
 
   const load = useCallback(async () => {
     const [i, r, p] = await Promise.all([api.get("/invoices"), api.get("/rooms"), api.get("/properties")]);
@@ -69,7 +71,8 @@ export default function Invoices() {
   const setStatus = async (inv, status) => {
     try {
       await api.put(`/invoices/${inv.id}/status`, { status });
-      toast.success("Đã cập nhật trạng thái"); load();
+      toast.success(status === "issued" ? "Đã phát hành hoá đơn" : "Đã cập nhật trạng thái");
+      load();
     } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
   };
 
@@ -84,7 +87,7 @@ export default function Invoices() {
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">Hoá đơn hàng tháng</h1>
-          <p className="text-sm text-slate-500 mt-1">Tổng = Thuê + Điện + Nước (theo số khách) + Dịch vụ + Phụ phí − Giảm trừ.</p>
+          <p className="text-sm text-slate-500 mt-1">Theo dõi lịch phát hành, hạn thu, các lần thu thực tế và công nợ chuyển tiếp theo từng phòng.</p>
         </div>
         <InvoiceGenerateDialog
           open={open} setOpen={setOpen}
@@ -105,12 +108,19 @@ export default function Invoices() {
 
       <InvoiceTable
         filtered={filtered} roomMap={roomMap} propMap={propMap} STATUS={STATUS}
-        setViewInv={setViewInv} setStatus={setStatus} cancel={cancel}
+        setViewInv={setViewInv} setPayInv={setPayInv} setStatus={setStatus} cancel={cancel}
       />
 
       <InvoiceDetailDialog
         viewInv={viewInv}
         setViewInv={setViewInv}
+        roomMap={roomMap}
+        onUpdated={load}
+      />
+
+      <InvoicePaymentDialog
+        payInv={payInv}
+        setPayInv={setPayInv}
         roomMap={roomMap}
         onUpdated={load}
       />

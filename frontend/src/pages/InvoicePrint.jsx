@@ -34,10 +34,10 @@ export default function InvoicePrint() {
   const tenantName = stayingTenants.map((t) => t.full_name).join(", ");
   const tenantPhone = stayingTenants[0]?.phone || "";
   const monthFmt = inv.billing_month ? inv.billing_month.split("-").reverse().join("/") : "";
-  const paid = inv.status === "paid" ? inv.total_amount : 0;
-  const remaining = inv.total_amount - paid;
+  const paid = Number(inv.amount_paid || (inv.status === "paid" ? inv.total_amount : 0));
+  const remaining = Number(inv.outstanding_amount != null ? inv.outstanding_amount : Math.max(0, inv.total_amount - paid));
   const qrSrc = pay.payment_qr_image
-    || `https://img.vietqr.io/image/${encodeURIComponent(pay.payment_bank_name || "VPB")}-${encodeURIComponent(pay.payment_account_number || "")}-compact2.png?amount=${inv.total_amount}&addInfo=${encodeURIComponent(`${tenantName} ${room?.room_name || ""}`)}&accountName=${encodeURIComponent(pay.payment_account_holder || "")}`;
+    || `https://img.vietqr.io/image/${encodeURIComponent(pay.payment_bank_name || "VPB")}-${encodeURIComponent(pay.payment_account_number || "")}-compact2.png?amount=${remaining > 0 ? remaining : inv.total_amount}&addInfo=${encodeURIComponent(`${tenantName} ${room?.room_name || ""}`)}&accountName=${encodeURIComponent(pay.payment_account_holder || "")}`;
 
   const downloadPng = async () => {
     if (!sheetRef.current) return;
