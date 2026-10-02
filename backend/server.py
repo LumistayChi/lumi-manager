@@ -184,6 +184,11 @@ class InvoiceStatusIn(BaseModel):
 class InvoiceDueDateIn(BaseModel):
     due_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
 
+class InvoicePaymentIn(BaseModel):
+    amount: float = Field(gt=0)
+    payment_date: Optional[str] = None
+    note: Optional[str] = ""
+
 class InvoiceScheduleIn(BaseModel):
     billing_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     issue_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
@@ -560,6 +565,85 @@ async def delete_meter_reading(mid: str, user: dict = Depends(require_owner)):
     await db.meter_readings.delete_one({"id": mid})
     return {"ok": True}
 
+def _invoice_amount_paid(inv: dict) -> float:
+    """Return collected amount, including a safe fallback for legacy paid invoices."""
+    if inv.get("amount_paid") is not None:
+        return max(0.0, float(inv.get("amount_paid") or 0))
+    if inv.get("status") == "paid":
+        return max(0.0, float(inv.get("total_amount") or 0))
+    return 0.0
+
+
+def _invoice_outstanding(inv: dict) -> float:
+    return max(0.0, float(inv.get("total_amount") or 0) - _invoice_amount_paid(inv))
+
+
+def _invoice_response(inv: dict) -> dict:
+    """Expose consistent payment/debt fields for both legacy and new invoices."""
+    if not inv:
+        return inv
+    inv = dict(inv)
+    inv.pop("_id", None)
+    previous_debt = max(0.0, float(inv.get("previous_debt_amount") or 0))
+    total = max(0.0, float(inv.get("total_amount") or 0))
+    amount_paid = min(total, _invoice_amount_paid(inv))
+    inv["previous_debt_amount"] = previous_debt
+    inv["current_charges_amount"] = float(inv.get("current_charges_amount") if inv.get("current_charges_amount") is not None else max(0.0, total - previous_debt))
+    inv["amount_paid"] = amount_paid
+    inv["outstanding_amount"] = max(0.0, total - amount_paid)
+    inv["payment_history"] = inv.get("payment_history") or []
+    return inv
+
+
+async def _active_carry_target(inv: dict) -> Optional[dict]:
+    """Return the live invoice that already received this invoice's remaining debt."""
+    target_id = inv.get("debt_carried_to_invoice_id")
+    if not target_id:
+        return None
+    target = await db.invoices.find_one({"id": target_id, "status": {"$ne": "cancelled"}}, {"_id": 0})
+    return target
+
+
+async def _previous_invoice_debt(room_id: str, billing_month: str) -> tuple[float, Optional[dict]]:
+    """Find the latest issued invoice before billing_month whose debt has not already been carried."""
+    prev = await db.invoices.find_one(
+        {
+            "room_id": room_id,
+            "billing_month": {"$lt": billing_month},
+            "status": {"$in": ["issued", "overdue", "paid"]},
+        },
+        {"_id": 0},
+        sort=[("billing_month", -1), ("created_at", -1)],
+    )
+    if not prev:
+        return 0.0, None
+    if await _active_carry_target(prev):
+        return 0.0, prev
+    return _invoice_outstanding(prev), prev
+
+
+async def _backfill_invoice_payment_fields():
+    """Make legacy invoices compatible with partial payments without changing their economic meaning."""
+    invoices = await db.invoices.find({}, {"_id": 0}).to_list(10000)
+    for inv in invoices:
+        total = max(0.0, float(inv.get("total_amount") or 0))
+        previous_debt = max(0.0, float(inv.get("previous_debt_amount") or 0))
+        amount_paid = _invoice_amount_paid(inv)
+        patch = {}
+        if "previous_debt_amount" not in inv:
+            patch["previous_debt_amount"] = 0.0
+        if "current_charges_amount" not in inv:
+            patch["current_charges_amount"] = max(0.0, total - previous_debt)
+        if "amount_paid" not in inv:
+            patch["amount_paid"] = min(total, amount_paid)
+        if "outstanding_amount" not in inv or abs(float(inv.get("outstanding_amount") or 0) - max(0.0, total - amount_paid)) > 0.01:
+            patch["outstanding_amount"] = max(0.0, total - amount_paid)
+        if "payment_history" not in inv:
+            patch["payment_history"] = []
+        if patch:
+            await db.invoices.update_one({"id": inv["id"]}, {"$set": patch})
+
+
 # ------------------- Invoice schedules -------------------
 @api.get("/invoice-schedules")
 async def list_invoice_schedules(
@@ -616,19 +700,20 @@ async def delete_invoice_schedule(pid: str, billing_month: str, user: dict = Dep
 # ------------------- Invoices -------------------
 @api.get("/invoices")
 async def list_invoices(user: dict = Depends(get_current_user)):
-    return await db.invoices.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)
+    docs = await db.invoices.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)
+    return [_invoice_response(doc) for doc in docs]
 
 @api.get("/invoices/{iid}")
 async def get_invoice(iid: str, user: dict = Depends(get_current_user)):
     doc = await db.invoices.find_one({"id": iid}, {"_id": 0})
     if not doc:
         raise HTTPException(404, "Không tìm thấy hoá đơn")
-    return doc
+    return _invoice_response(doc)
 
 @api.get("/invoices-preview")
 async def preview_invoice(room_id: str, billing_month: str, extra_amount: float = 0,
                          discount_amount: float = 0, user: dict = Depends(get_current_user)):
-    """Preview tổng tiền theo đúng công thức: thuê + điện + (nước = số khách × giá/người) + DV + phụ phí − giảm."""
+    """Preview current-month charges plus any unpaid debt from the latest issued invoice."""
     room = await db.rooms.find_one({"id": room_id}, {"_id": 0})
     if not room:
         raise HTTPException(404, "Không tìm thấy phòng")
@@ -644,7 +729,9 @@ async def preview_invoice(room_id: str, billing_month: str, extra_amount: float 
     auto_disc, auto_ext, applied = await compute_room_promotions(room_id, billing_month, subtotal)
     final_extra = extra_amount + auto_ext
     final_disc = discount_amount + auto_disc
-    total = subtotal + final_extra - final_disc
+    current_charges = max(0.0, subtotal + final_extra - final_disc)
+    previous_debt, debt_source = await _previous_invoice_debt(room_id, billing_month)
+    total = current_charges + previous_debt
     dup = await db.invoices.find_one({"room_id": room_id, "billing_month": billing_month,
                                      "status": {"$ne": "cancelled"}})
     return {
@@ -659,17 +746,20 @@ async def preview_invoice(room_id: str, billing_month: str, extra_amount: float 
         "manual_extra": extra_amount, "manual_discount": discount_amount,
         "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
         "applied_promotions": applied,
+        "current_charges_amount": current_charges,
+        "previous_debt_amount": previous_debt,
+        "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
+        "previous_debt_billing_month": debt_source.get("billing_month") if debt_source and previous_debt > 0 else None,
         "total_amount": total,
         "has_existing_invoice": bool(dup),
     }
 
 @api.post("/invoices/generate")
 async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_current_user)):
-    """Tạo hoá đơn tháng cho phòng dựa trên meter reading + số khách đang ở."""
+    """Create a draft monthly invoice. Outstanding debt is rechecked again at issue time."""
     room = await db.rooms.find_one({"id": data.room_id})
     if not room:
         raise HTTPException(404, "Không tìm thấy phòng")
-    # Dedupe: 1 phòng — 1 hoá đơn / tháng
     dup = await db.invoices.find_one({"room_id": data.room_id, "billing_month": data.billing_month,
                                      "status": {"$ne": "cancelled"}})
     if dup:
@@ -680,7 +770,6 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     water_amount = tenants_count * room.get("water_price_per_person", 0)
     service_amount = room.get("service_fee_per_room", 0)
     room_rent = room.get("rent_price", 0)
-    # Try use rent from active contract if any
     contract = await active_contract_for_room(data.room_id)
     if contract:
         room_rent = contract.get("rent_price", room_rent)
@@ -688,7 +777,9 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     auto_disc, auto_ext, applied = await compute_room_promotions(data.room_id, data.billing_month, subtotal)
     final_extra = data.extra_amount + auto_ext
     final_disc = data.discount_amount + auto_disc
-    total = subtotal + final_extra - final_disc
+    current_charges = max(0.0, subtotal + final_extra - final_disc)
+    previous_debt, debt_source = await _previous_invoice_debt(data.room_id, data.billing_month)
+    total = current_charges + previous_debt
     doc = {
         "id": new_id(), "created_at": now_iso(),
         "room_id": data.room_id, "contract_id": contract["id"] if contract else None,
@@ -706,33 +797,132 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
         "auto_promo_extra": auto_ext,
         "auto_promo_discount": auto_disc,
         "applied_promotions": applied,
+        "current_charges_amount": current_charges,
+        "previous_debt_amount": previous_debt,
+        "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
         "total_amount": total,
+        "amount_paid": 0.0,
+        "outstanding_amount": total,
+        "payment_history": [],
         "status": "draft",
         "note": data.note,
         "issued_at": None, "due_date": None, "paid_at": None,
+        "debt_carried_to_invoice_id": None,
+        "debt_carried_amount": 0.0,
     }
     await db.invoices.insert_one(doc)
-    doc.pop("_id", None); return doc
+    return _invoice_response(doc)
 
 @api.put("/invoices/{iid}/status")
 async def update_invoice_status(iid: str, data: InvoiceStatusIn, user: dict = Depends(get_current_user)):
-    inv = await db.invoices.find_one({"id": iid})
+    inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
     if not inv:
         raise HTTPException(404, "Không tìm thấy hoá đơn")
-    if inv.get("status") == "paid" and data.status not in ("paid", "cancelled"):
-        raise HTTPException(400, "Hoá đơn đã thanh toán không thể sửa trạng thái")
+    inv = _invoice_response(inv)
+    if inv.get("status") == "cancelled":
+        raise HTTPException(400, "Hoá đơn đã huỷ")
+
     patch = {"status": data.status}
+    push_payment = None
+
     if data.status == "issued" and not inv.get("issued_at"):
         issued_at = now_iso()
         issued_date = datetime.fromisoformat(issued_at.replace("Z", "+00:00")).date()
         patch["issued_at"] = issued_at
-        # Mặc định hạn thu = 5 ngày sau ngày phát hành. Người dùng có thể sửa sau.
         if not inv.get("due_date"):
             patch["due_date"] = (issued_date + timedelta(days=5)).isoformat()
+
+        # Recheck previous debt at the moment the invoice is actually issued.
+        previous_debt, debt_source = await _previous_invoice_debt(inv["room_id"], inv["billing_month"])
+        current_charges = float(inv.get("current_charges_amount") or max(0.0, inv["total_amount"] - inv.get("previous_debt_amount", 0)))
+        total = current_charges + previous_debt
+        patch.update({
+            "previous_debt_amount": previous_debt,
+            "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
+            "total_amount": total,
+            "outstanding_amount": max(0.0, total - inv.get("amount_paid", 0)),
+        })
+        if debt_source and previous_debt > 0:
+            await db.invoices.update_one(
+                {"id": debt_source["id"]},
+                {"$set": {"debt_carried_to_invoice_id": iid, "debt_carried_amount": previous_debt}},
+            )
+
     if data.status == "paid":
+        carry_target = await _active_carry_target(inv)
+        if carry_target:
+            raise HTTPException(400, f"Khoản nợ đã được chuyển sang hoá đơn tháng {carry_target.get('billing_month')}; không thể thu trùng trên hoá đơn cũ")
+        # Legacy/manual "paid" action means collect the entire remaining balance.
+        remaining = inv.get("outstanding_amount", _invoice_outstanding(inv))
+        if remaining > 0.01:
+            push_payment = {
+                "id": new_id(), "amount": remaining, "payment_date": today().isoformat(),
+                "created_at": now_iso(), "note": "Thu đủ qua thao tác đánh dấu đã thanh toán",
+            }
+            patch["amount_paid"] = inv.get("amount_paid", 0) + remaining
+            patch["outstanding_amount"] = 0.0
         patch["paid_at"] = now_iso()
-    await db.invoices.update_one({"id": iid}, {"$set": patch})
-    return await db.invoices.find_one({"id": iid}, {"_id": 0})
+        patch["status"] = "paid"
+
+    update = {"$set": patch}
+    if push_payment:
+        update["$push"] = {"payment_history": push_payment}
+    await db.invoices.update_one({"id": iid}, update)
+    return _invoice_response(await db.invoices.find_one({"id": iid}, {"_id": 0}))
+
+@api.post("/invoices/{iid}/payments")
+async def add_invoice_payment(iid: str, data: InvoicePaymentIn, user: dict = Depends(get_current_user)):
+    """Record an actual collection. Supports repeated partial payments until the invoice is fully settled."""
+    inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
+    if not inv:
+        raise HTTPException(404, "Không tìm thấy hoá đơn")
+    inv = _invoice_response(inv)
+    if inv.get("status") == "draft":
+        raise HTTPException(400, "Phải phát hành hoá đơn trước khi thu tiền")
+    if inv.get("status") == "cancelled":
+        raise HTTPException(400, "Không thể thu tiền cho hoá đơn đã huỷ")
+    carry_target = await _active_carry_target(inv)
+    if carry_target:
+        raise HTTPException(400, f"Khoản nợ của hoá đơn này đã được chuyển sang hoá đơn tháng {carry_target.get('billing_month')}. Hãy thu tiền trên hoá đơn đó.")
+
+    remaining = inv["outstanding_amount"]
+    if remaining <= 0.01:
+        raise HTTPException(400, "Hoá đơn đã thu đủ")
+    amount = round(float(data.amount), 2)
+    if amount > remaining + 0.01:
+        raise HTTPException(400, f"Số tiền thu không được vượt quá số còn nợ ({remaining:,.0f} ₫)")
+
+    payment_date = data.payment_date or today().isoformat()
+    try:
+        datetime.strptime(payment_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "Ngày thu tiền không hợp lệ")
+
+    payment = {
+        "id": new_id(),
+        "amount": amount,
+        "payment_date": payment_date,
+        "created_at": now_iso(),
+        "note": data.note or "",
+        "recorded_by": user.get("email", ""),
+    }
+    new_paid = min(inv["total_amount"], inv["amount_paid"] + amount)
+    new_outstanding = max(0.0, inv["total_amount"] - new_paid)
+    new_status = "paid" if new_outstanding <= 0.01 else "issued"
+    if new_outstanding > 0.01 and inv.get("due_date"):
+        try:
+            if datetime.strptime(inv["due_date"], "%Y-%m-%d").date() < today():
+                new_status = "overdue"
+        except ValueError:
+            pass
+    patch = {
+        "amount_paid": new_paid,
+        "outstanding_amount": new_outstanding,
+        "status": new_status,
+        "paid_at": now_iso() if new_status == "paid" else None,
+    }
+    await db.invoices.update_one({"id": iid}, {"$set": patch, "$push": {"payment_history": payment}})
+    return _invoice_response(await db.invoices.find_one({"id": iid}, {"_id": 0}))
 
 @api.put("/invoices/{iid}/due-date")
 async def update_invoice_due_date(iid: str, data: InvoiceDueDateIn, user: dict = Depends(get_current_user)):
@@ -750,16 +940,30 @@ async def update_invoice_due_date(iid: str, data: InvoiceDueDateIn, user: dict =
         issued_date = datetime.fromisoformat(issued_at.replace("Z", "+00:00")).date()
         if due < issued_date:
             raise HTTPException(400, "Hạn thu không thể trước ngày phát hành")
-    await db.invoices.update_one({"id": iid}, {"$set": {"due_date": data.due_date}})
-    return await db.invoices.find_one({"id": iid}, {"_id": 0})
+    status = inv.get("status")
+    outstanding = _invoice_outstanding(inv)
+    if outstanding > 0.01 and status in ("issued", "overdue"):
+        status = "overdue" if due < today() else "issued"
+    await db.invoices.update_one({"id": iid}, {"$set": {"due_date": data.due_date, "status": status}})
+    return _invoice_response(await db.invoices.find_one({"id": iid}, {"_id": 0}))
 
 @api.delete("/invoices/{iid}")
 async def cancel_invoice(iid: str, user: dict = Depends(require_owner)):
-    inv = await db.invoices.find_one({"id": iid})
+    inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
     if not inv:
         return {"ok": True}
-    if inv.get("status") == "paid":
-        raise HTTPException(400, "Hoá đơn đã thanh toán, chỉ có thể huỷ, không xoá được")
+    inv = _invoice_response(inv)
+    if inv.get("amount_paid", 0) > 0.01:
+        raise HTTPException(400, "Hoá đơn đã ghi nhận thu tiền nên không thể huỷ")
+    target = await _active_carry_target(inv)
+    if target:
+        raise HTTPException(400, f"Không thể huỷ vì công nợ đã được chuyển sang hoá đơn tháng {target.get('billing_month')}")
+    source_id = inv.get("previous_debt_invoice_id")
+    if source_id:
+        await db.invoices.update_one(
+            {"id": source_id, "debt_carried_to_invoice_id": iid},
+            {"$set": {"debt_carried_to_invoice_id": None, "debt_carried_amount": 0.0}},
+        )
     await db.invoices.update_one({"id": iid}, {"$set": {"status": "cancelled"}})
     return {"ok": True, "cancelled": True}
 
@@ -833,7 +1037,7 @@ async def monthly_property_finance(billing_month: str, user: dict = Depends(get_
 
     invoices = await db.invoices.find(
         {"billing_month": billing_month, "status": {"$ne": "cancelled"}},
-        {"_id": 0, "room_id": 1, "total_amount": 1, "status": 1},
+        {"_id": 0, "room_id": 1, "total_amount": 1, "current_charges_amount": 1, "previous_debt_amount": 1, "amount_paid": 1, "outstanding_amount": 1, "status": 1},
     ).to_list(10000)
     expenses = await db.property_expenses.find(
         {"billing_month": billing_month}, {"_id": 0}
@@ -845,11 +1049,14 @@ async def monthly_property_finance(billing_month: str, user: dict = Depends(get_
         if not pid:
             continue
         stat = invoice_stats.setdefault(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
-        amount = float(inv.get("total_amount") or 0)
-        stat["billed"] += amount
+        total = float(inv.get("total_amount") or 0)
+        previous_debt = float(inv.get("previous_debt_amount") or 0)
+        current_charges = float(inv.get("current_charges_amount") if inv.get("current_charges_amount") is not None else max(0.0, total - previous_debt))
+        paid_amount = _invoice_amount_paid(inv)
+        stat["billed"] += current_charges
+        stat["paid"] += paid_amount
         stat["invoice_count"] += 1
-        if inv.get("status") == "paid":
-            stat["paid"] += amount
+        if _invoice_outstanding(inv) <= 0.01 and inv.get("status") != "draft":
             stat["paid_count"] += 1
 
     expense_stats = {}
@@ -1137,6 +1344,12 @@ async def get_alerts(user: dict = Depends(get_current_user)):
     ).to_list(5000)
     overdue = []
     for inv in invs:
+        inv = _invoice_response(inv)
+        if inv.get("outstanding_amount", 0) <= 0.01:
+            continue
+        # Once debt is moved into the next issued invoice, alert only on the new invoice.
+        if await _active_carry_target(inv):
+            continue
         due_date_raw = inv.get("due_date")
         # Backfill invoices that were issued before this feature existed.
         if not due_date_raw and inv.get("issued_at"):
@@ -1162,6 +1375,8 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                 "invoice_id": inv["id"],
                 "billing_month": inv["billing_month"],
                 "total_amount": inv["total_amount"],
+                "amount_paid": inv.get("amount_paid", 0),
+                "outstanding_amount": inv.get("outstanding_amount", inv["total_amount"]),
                 "issued_at": inv.get("issued_at"),
                 "due_date": due_date_raw,
                 "days_overdue": (today_date - due_date).days,
@@ -1193,22 +1408,28 @@ async def dashboard(user: dict = Depends(get_current_user)):
         if c2["display_status"] == "expiring_soon":
             expiring += 1
 
-    unpaid = await db.invoices.aggregate([
-        {"$match": {"status": {"$in": ["issued", "overdue"]}}},
-        {"$group": {"_id": None, "s": {"$sum": "$total_amount"}, "n": {"$sum": 1}}},
-    ]).to_list(1)
-    paid = await db.invoices.aggregate([
-        {"$match": {"status": "paid"}},
-        {"$group": {"_id": None, "s": {"$sum": "$total_amount"}}},
-    ]).to_list(1)
-
-    monthly = await db.invoices.aggregate([
-        {"$match": {"status": {"$ne": "cancelled"}}},
-        {"$group": {"_id": "$billing_month",
-                   "total": {"$sum": "$total_amount"},
-                   "paid": {"$sum": {"$cond": [{"$eq": ["$status", "paid"]}, "$total_amount", 0]}}}},
-        {"$sort": {"_id": 1}},
-    ]).to_list(24)
+    finance_invoices = await db.invoices.find({"status": {"$ne": "cancelled"}}, {"_id": 0}).to_list(10000)
+    revenue_paid = 0.0
+    revenue_unpaid = 0.0
+    unpaid_count = 0
+    monthly_map = {}
+    for raw_inv in finance_invoices:
+        inv = _invoice_response(raw_inv)
+        if inv.get("status") == "draft":
+            continue
+        revenue_paid += inv.get("amount_paid", 0)
+        carry_target = await _active_carry_target(inv)
+        active_outstanding = 0.0 if carry_target else inv.get("outstanding_amount", 0)
+        if active_outstanding > 0.01:
+            revenue_unpaid += active_outstanding
+            unpaid_count += 1
+        month = inv.get("billing_month")
+        if month:
+            m = monthly_map.setdefault(month, {"total": 0.0, "paid": 0.0})
+            # Revenue by month excludes debt brought forward to avoid double-counting billed revenue.
+            m["total"] += inv.get("current_charges_amount", max(0.0, inv.get("total_amount", 0) - inv.get("previous_debt_amount", 0)))
+            m["paid"] += inv.get("amount_paid", 0)
+    monthly = [{"month": month, **vals} for month, vals in sorted(monthly_map.items())]
 
     tenants_staying = await db.tenants.count_documents({"status": "staying"})
     occupancy = round(rooms_occupied / rooms_total * 100) if rooms_total else 0
@@ -1222,10 +1443,10 @@ async def dashboard(user: dict = Depends(get_current_user)):
         "tenants_staying": tenants_staying,
         "occupancy_pct": occupancy,
         "contracts_expiring": expiring,
-        "revenue_paid": (paid[0]["s"] if paid else 0),
-        "revenue_unpaid": (unpaid[0]["s"] if unpaid else 0),
-        "unpaid_count": (unpaid[0]["n"] if unpaid else 0),
-        "monthly": [{"month": m["_id"], "total": m["total"], "paid": m["paid"]} for m in monthly],
+        "revenue_paid": revenue_paid,
+        "revenue_unpaid": revenue_unpaid,
+        "unpaid_count": unpaid_count,
+        "monthly": monthly,
     }
 
 # ------------------- App setup -------------------
@@ -1508,6 +1729,7 @@ async def seed_data():
 @app.on_event("startup")
 async def startup():
     await seed_data()
+    await _backfill_invoice_payment_fields()
 
 @app.on_event("shutdown")
 async def shutdown():
