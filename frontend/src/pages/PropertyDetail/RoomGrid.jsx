@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { DoorOpen, Edit, Archive, Users } from "lucide-react";
+import { DoorOpen, Edit, Archive, Users, CalendarClock } from "lucide-react";
 import { fmtVND } from "../../lib/api";
 import { Button } from "../../components/ui/button";
 
@@ -22,6 +22,7 @@ export function RoomGrid({ rooms, STATUS, openEdit, archive, changeStatus }) {
             <div className="mt-3 space-y-0.5 text-xs text-slate-600">
               <div className="font-mono-tabular font-bold text-sm">{fmtVND(r.rent_price)}</div>
               <div className="flex items-center gap-1"><Users className="h-3 w-3" />{r.active_tenants_count || 0} khách</div>
+              <div className="flex items-center gap-1 text-sky-700"><CalendarClock className="h-3 w-3" />Xuất HĐ ngày {r.invoice_issue_day || 1} · hạn +5 ngày</div>
             </div>
             <div className="mt-3 flex gap-1">
               <Link to={`/app/rooms/${r.id}`} data-testid={`view-room-${r.id}`} className="flex-1">
