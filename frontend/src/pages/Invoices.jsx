@@ -5,6 +5,7 @@ import { InvoiceGenerateDialog } from "./Invoices/InvoiceGenerateDialog";
 import { InvoiceFilters } from "./Invoices/InvoiceFilters";
 import { InvoiceTable } from "./Invoices/InvoiceTable";
 import { InvoiceDetailDialog } from "./Invoices/InvoiceDetailDialog";
+import { InvoiceSchedulePanel } from "./Invoices/InvoiceSchedulePanel";
 
 const STATUS = {
   draft: { label: "Nháp", cls: "bg-slate-100 text-slate-600" },
@@ -93,6 +94,8 @@ export default function Invoices() {
         />
       </div>
 
+      <InvoiceSchedulePanel properties={props} />
+
       <InvoiceFilters
         STATUS={STATUS} props={props} months={months}
         filterProperty={filterProperty} setFilterProperty={setFilterProperty}
@@ -105,7 +108,12 @@ export default function Invoices() {
         setViewInv={setViewInv} setStatus={setStatus} cancel={cancel}
       />
 
-      <InvoiceDetailDialog viewInv={viewInv} setViewInv={setViewInv} roomMap={roomMap} />
+      <InvoiceDetailDialog
+        viewInv={viewInv}
+        setViewInv={setViewInv}
+        roomMap={roomMap}
+        onUpdated={load}
+      />
     </div>
   );
 }

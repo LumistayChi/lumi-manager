@@ -75,7 +75,7 @@ export default function InvoicePrint() {
         .header-grid { display: grid; grid-template-columns: 1fr 1.3fr; }
         .header-left { border: 1px solid #111; display: flex; align-items: center; justify-content: center; padding: 18px; }
         .logo-img { width: 230px; max-width: 100%; object-fit: contain; }
-        .header-right { display: grid; grid-template-rows: auto 1fr 1fr 1fr 1fr; }
+        .header-right { display: grid; grid-template-rows: auto repeat(5, 1fr); }
         .header-title { background: #fff; border: 1px solid #111; border-left: 0; text-align: center; font-weight: 800; padding: 10px 8px; font-size: 18px; color: #a61b1b; }
         .header-row { display: grid; grid-template-columns: 160px 1fr; }
         .header-row > div { border: 1px solid #111; border-left: 0; border-top: 0; padding: 6px 10px; font-size: 16px; }

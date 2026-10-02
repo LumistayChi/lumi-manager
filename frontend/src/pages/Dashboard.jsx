@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, fmtVND } from "../lib/api";
-import { Building2, DoorOpen, Users, Receipt, AlertCircle, ArrowRight, Clock, AlertTriangle, FileWarning } from "lucide-react";
+import { Building2, DoorOpen, Users, Receipt, AlertCircle, ArrowRight, Clock, AlertTriangle, FileWarning, CalendarClock } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 
 const Stat = ({ icon: Icon, label, value, hint, color }) => (
@@ -17,7 +17,7 @@ const Stat = ({ icon: Icon, label, value, hint, color }) => (
 
 export default function Dashboard() {
   const [s, setS] = useState(null);
-  const [alerts, setAlerts] = useState({ expiring_contracts: [], overdue_invoices: [] });
+  const [alerts, setAlerts] = useState({ expiring_contracts: [], missing_invoices: [], overdue_invoices: [] });
 
   const load = useCallback(() => {
     api.get("/dashboard/summary").then(({ data }) => setS(data));
@@ -27,7 +27,7 @@ export default function Dashboard() {
 
   if (!s) return <div className="text-slate-500">Đang tải...</div>;
   const chart = (s.monthly || []).map((m) => ({ month: m.month, "Tổng": m.total, "Đã thu": m.paid }));
-  const hasAlerts = alerts.expiring_contracts.length > 0 || alerts.overdue_invoices.length > 0;
+  const hasAlerts = alerts.expiring_contracts.length > 0 || alerts.missing_invoices.length > 0 || alerts.overdue_invoices.length > 0;
 
   return (
     <div className="space-y-6" data-testid="dashboard-page">
@@ -37,7 +37,7 @@ export default function Dashboard() {
       </div>
 
       {hasAlerts && (
-        <div className="grid lg:grid-cols-2 gap-4" data-testid="alerts-section">
+        <div className="grid lg:grid-cols-3 gap-4" data-testid="alerts-section">
           {alerts.expiring_contracts.length > 0 && (
             <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5">
               <div className="flex items-center gap-2 mb-3">
@@ -64,6 +64,29 @@ export default function Dashboard() {
             </div>
           )}
 
+          {alerts.missing_invoices.length > 0 && (
+            <div className="bg-sky-50 border border-sky-200 rounded-2xl p-5">
+              <div className="flex items-center gap-2 mb-3">
+                <CalendarClock className="h-5 w-5 text-sky-700" />
+                <h3 className="font-display font-bold text-sky-900">Chưa phát hành hoá đơn <span className="font-mono-tabular">({alerts.missing_invoices.length})</span></h3>
+              </div>
+              <div className="space-y-2 max-h-72 overflow-auto pr-1">
+                {alerts.missing_invoices.map((inv, idx) => (
+                  <Link key={`${inv.room_id}-${inv.billing_month}-${idx}`} to="/app/invoices" className="flex items-center gap-3 p-2.5 rounded-lg bg-white hover:bg-sky-100/50 border border-sky-100 transition-colors">
+                    <div className="h-9 w-9 rounded-lg bg-sky-100 grid place-items-center shrink-0">
+                      <CalendarClock className="h-4 w-4 text-sky-700" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
+                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · lịch xuất {inv.issue_date}{inv.has_draft ? " · đã có bản nháp" : ""}</div>
+                    </div>
+                    <div className="font-mono-tabular font-bold text-sky-700 text-xs shrink-0">{inv.days_late === 0 ? "Hôm nay" : `+${inv.days_late} ngày`}</div>
+                  </Link>
+                ))}
+              </div>
+            </div>
+          )}
+
           {alerts.overdue_invoices.length > 0 && (
             <div className="bg-rose-50 border border-rose-200 rounded-2xl p-5">
               <div className="flex items-center gap-2 mb-3">
@@ -78,7 +101,7 @@ export default function Dashboard() {
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
-                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · trễ {inv.months_overdue} tháng</div>
+                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · hạn thu {inv.due_date} · trễ {inv.days_overdue} ngày</div>
                     </div>
                     <div className="font-mono-tabular font-bold text-rose-700 text-sm shrink-0">{fmtVND(inv.total_amount)}</div>
                   </Link>
