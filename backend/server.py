@@ -181,6 +181,13 @@ class InvoiceGenerateIn(BaseModel):
 class InvoiceStatusIn(BaseModel):
     status: Literal["draft", "issued", "paid", "overdue", "cancelled"]
 
+class InvoiceDueDateIn(BaseModel):
+    due_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+class InvoiceScheduleIn(BaseModel):
+    billing_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    issue_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
 # Property operating expenses / monthly profit
 ExpenseCategory = Literal[
     "electricity", "water", "wifi", "repair", "rent",
@@ -553,6 +560,59 @@ async def delete_meter_reading(mid: str, user: dict = Depends(require_owner)):
     await db.meter_readings.delete_one({"id": mid})
     return {"ok": True}
 
+# ------------------- Invoice schedules -------------------
+@api.get("/invoice-schedules")
+async def list_invoice_schedules(
+    property_id: Optional[str] = None,
+    billing_month: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    filt = {}
+    if property_id:
+        filt["property_id"] = property_id
+    if billing_month:
+        filt["billing_month"] = billing_month
+    return await db.invoice_schedules.find(filt, {"_id": 0}).sort([("billing_month", -1), ("issue_date", 1)]).to_list(5000)
+
+@api.put("/properties/{pid}/invoice-schedules/{billing_month}")
+async def upsert_invoice_schedule(
+    pid: str, billing_month: str, data: InvoiceScheduleIn,
+    user: dict = Depends(get_current_user),
+):
+    if data.billing_month != billing_month:
+        raise HTTPException(400, "Tháng trong đường dẫn và dữ liệu không khớp")
+    prop = await db.properties.find_one({"id": pid}, {"_id": 0})
+    if not prop:
+        raise HTTPException(404, "Không tìm thấy căn nhà")
+    if not data.issue_date.startswith(billing_month + "-"):
+        raise HTTPException(400, "Ngày xuất hoá đơn phải nằm trong tháng đã chọn")
+    try:
+        datetime.strptime(data.issue_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "Ngày xuất hoá đơn không hợp lệ")
+    doc = {
+        "id": new_id(),
+        "property_id": pid,
+        "billing_month": billing_month,
+        "issue_date": data.issue_date,
+        "updated_at": now_iso(),
+    }
+    existing = await db.invoice_schedules.find_one({"property_id": pid, "billing_month": billing_month})
+    if existing:
+        await db.invoice_schedules.update_one(
+            {"id": existing["id"]},
+            {"$set": {"issue_date": data.issue_date, "updated_at": now_iso()}},
+        )
+    else:
+        doc["created_at"] = now_iso()
+        await db.invoice_schedules.insert_one(doc)
+    return await db.invoice_schedules.find_one({"property_id": pid, "billing_month": billing_month}, {"_id": 0})
+
+@api.delete("/properties/{pid}/invoice-schedules/{billing_month}")
+async def delete_invoice_schedule(pid: str, billing_month: str, user: dict = Depends(get_current_user)):
+    await db.invoice_schedules.delete_one({"property_id": pid, "billing_month": billing_month})
+    return {"ok": True}
+
 # ------------------- Invoices -------------------
 @api.get("/invoices")
 async def list_invoices(user: dict = Depends(get_current_user)):
@@ -649,7 +709,7 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
         "total_amount": total,
         "status": "draft",
         "note": data.note,
-        "issued_at": None, "paid_at": None,
+        "issued_at": None, "due_date": None, "paid_at": None,
     }
     await db.invoices.insert_one(doc)
     doc.pop("_id", None); return doc
@@ -663,10 +723,34 @@ async def update_invoice_status(iid: str, data: InvoiceStatusIn, user: dict = De
         raise HTTPException(400, "Hoá đơn đã thanh toán không thể sửa trạng thái")
     patch = {"status": data.status}
     if data.status == "issued" and not inv.get("issued_at"):
-        patch["issued_at"] = now_iso()
+        issued_at = now_iso()
+        issued_date = datetime.fromisoformat(issued_at.replace("Z", "+00:00")).date()
+        patch["issued_at"] = issued_at
+        # Mặc định hạn thu = 5 ngày sau ngày phát hành. Người dùng có thể sửa sau.
+        if not inv.get("due_date"):
+            patch["due_date"] = (issued_date + timedelta(days=5)).isoformat()
     if data.status == "paid":
         patch["paid_at"] = now_iso()
     await db.invoices.update_one({"id": iid}, {"$set": patch})
+    return await db.invoices.find_one({"id": iid}, {"_id": 0})
+
+@api.put("/invoices/{iid}/due-date")
+async def update_invoice_due_date(iid: str, data: InvoiceDueDateIn, user: dict = Depends(get_current_user)):
+    inv = await db.invoices.find_one({"id": iid})
+    if not inv:
+        raise HTTPException(404, "Không tìm thấy hoá đơn")
+    if inv.get("status") == "cancelled":
+        raise HTTPException(400, "Không thể cập nhật hạn thu cho hoá đơn đã huỷ")
+    try:
+        due = datetime.strptime(data.due_date, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(400, "Ngày tới hạn không hợp lệ")
+    issued_at = inv.get("issued_at")
+    if issued_at:
+        issued_date = datetime.fromisoformat(issued_at.replace("Z", "+00:00")).date()
+        if due < issued_date:
+            raise HTTPException(400, "Hạn thu không thể trước ngày phát hành")
+    await db.invoices.update_one({"id": iid}, {"$set": {"due_date": data.due_date}})
     return await db.invoices.find_one({"id": iid}, {"_id": 0})
 
 @api.delete("/invoices/{iid}")
@@ -973,7 +1057,7 @@ def _month_diff(m1: str, m2: str) -> int:
 
 @api.get("/alerts")
 async def get_alerts(user: dict = Depends(get_current_user)):
-    """Trả về danh sách cụ thể: phòng có hợp đồng sắp hết hạn (<=30 ngày) & hoá đơn quá hạn."""
+    """Cảnh báo hợp đồng, lịch xuất hoá đơn và hoá đơn quá hạn thanh toán."""
     # Expiring contracts (<= 30 days)
     contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
     expiring = []
@@ -985,7 +1069,8 @@ async def get_alerts(user: dict = Depends(get_current_user)):
             tenant_names = []
             for tid in c.get("tenant_ids", []):
                 t = await db.tenants.find_one({"id": tid}, {"_id": 0})
-                if t: tenant_names.append(t.get("full_name"))
+                if t:
+                    tenant_names.append(t.get("full_name"))
             expiring.append({
                 "contract_id": c["id"], "contract_code": c.get("contract_code"),
                 "end_date": c["end_date"], "days_remaining": c2["days_remaining"],
@@ -996,30 +1081,100 @@ async def get_alerts(user: dict = Depends(get_current_user)):
             })
     expiring.sort(key=lambda x: x.get("days_remaining") or 999)
 
-    # Overdue invoices: issued/overdue AND billing_month < current month
-    now_month = datetime.now(timezone.utc).strftime("%Y-%m")
+    today_date = today()
+    today_str = today_date.isoformat()
+
+    # Missing invoice alerts based on the configured monthly issue schedule.
+    schedules = await db.invoice_schedules.find({"issue_date": {"$lte": today_str}}, {"_id": 0}).to_list(5000)
+    missing_invoices = []
+    for schedule in schedules:
+        pid = schedule.get("property_id")
+        month = schedule.get("billing_month")
+        first, last = _month_bounds(month)
+        prop = await db.properties.find_one({"id": pid}, {"_id": 0})
+        if not prop or prop.get("status") == "inactive":
+            continue
+        rooms = await db.rooms.find({"property_id": pid, "status": {"$ne": "inactive"}}, {"_id": 0}).to_list(1000)
+        for room in rooms:
+            # A room is billable for the month if a contract overlaps that month.
+            contract = await db.contracts.find_one({
+                "room_id": room["id"],
+                "start_date": {"$lte": last},
+                "end_date": {"$gte": first},
+                "status": {"$in": ["active", "terminated"]},
+            }, {"_id": 0})
+            if not contract:
+                continue
+            issued = await db.invoices.find_one({
+                "room_id": room["id"],
+                "billing_month": month,
+                "status": {"$in": ["issued", "paid", "overdue"]},
+            }, {"_id": 0})
+            if issued:
+                continue
+            draft = await db.invoices.find_one({
+                "room_id": room["id"],
+                "billing_month": month,
+                "status": "draft",
+            }, {"_id": 0})
+            issue_date = datetime.strptime(schedule["issue_date"], "%Y-%m-%d").date()
+            missing_invoices.append({
+                "property_id": pid,
+                "property_name": prop.get("name", ""),
+                "room_id": room["id"],
+                "room_name": room.get("room_name", "—"),
+                "billing_month": month,
+                "issue_date": schedule["issue_date"],
+                "days_late": max(0, (today_date - issue_date).days),
+                "draft_invoice_id": draft.get("id") if draft else None,
+                "has_draft": bool(draft),
+            })
+    missing_invoices.sort(key=lambda x: (-x["days_late"], x["property_name"], x["room_name"]))
+
+    # Payment overdue alerts use due_date, not billing month.
     invs = await db.invoices.find(
         {"status": {"$in": ["issued", "overdue"]}}, {"_id": 0}
     ).to_list(5000)
     overdue = []
     for inv in invs:
-        if inv["billing_month"] < now_month:
-            # Auto-flip to 'overdue' status
-            if inv["status"] != "overdue":
+        due_date_raw = inv.get("due_date")
+        # Backfill invoices that were issued before this feature existed.
+        if not due_date_raw and inv.get("issued_at"):
+            try:
+                issued_date = datetime.fromisoformat(inv["issued_at"].replace("Z", "+00:00")).date()
+                due_date_raw = (issued_date + timedelta(days=5)).isoformat()
+                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"due_date": due_date_raw}})
+            except (ValueError, TypeError):
+                due_date_raw = None
+        if not due_date_raw:
+            continue
+        try:
+            due_date = datetime.strptime(due_date_raw, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if due_date < today_date:
+            if inv.get("status") != "overdue":
                 await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "overdue"}})
                 inv["status"] = "overdue"
             room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
             prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
             overdue.append({
-                "invoice_id": inv["id"], "billing_month": inv["billing_month"],
+                "invoice_id": inv["id"],
+                "billing_month": inv["billing_month"],
                 "total_amount": inv["total_amount"],
-                "months_overdue": _month_diff(inv["billing_month"], now_month),
+                "issued_at": inv.get("issued_at"),
+                "due_date": due_date_raw,
+                "days_overdue": (today_date - due_date).days,
                 "room_id": inv["room_id"],
                 "room_name": room.get("room_name") if room else "—",
                 "property_name": prop.get("name") if prop else "",
             })
-    overdue.sort(key=lambda x: -x["months_overdue"])
-    return {"expiring_contracts": expiring, "overdue_invoices": overdue}
+    overdue.sort(key=lambda x: -x["days_overdue"])
+    return {
+        "expiring_contracts": expiring,
+        "missing_invoices": missing_invoices,
+        "overdue_invoices": overdue,
+    }
 
 # ------------------- Dashboard -------------------
 @api.get("/dashboard/summary")
