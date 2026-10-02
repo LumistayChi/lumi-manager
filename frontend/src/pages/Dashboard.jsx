@@ -13,6 +13,7 @@ import {
   CalendarClock,
   CircleDollarSign,
   CheckCircle2,
+  RefreshCw,
 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend } from "recharts";
 
@@ -56,13 +57,35 @@ export default function Dashboard() {
     payment_due_today: [],
     payment_overdue: [],
   });
+  const [alertsLoading, setAlertsLoading] = useState(true);
+  const [alertsError, setAlertsError] = useState("");
+  const [alertsUpdatedAt, setAlertsUpdatedAt] = useState(null);
+
+  const loadAlerts = useCallback(async () => {
+    setAlertsLoading(true);
+    setAlertsError("");
+    try {
+      const { data } = await api.get("/alerts");
+      setAlerts((prev) => ({ ...prev, ...data }));
+      setAlertsUpdatedAt(new Date());
+    } catch (err) {
+      setAlertsError(err?.response?.data?.detail || "Không tải được cảnh báo. Vui lòng thử lại.");
+    } finally {
+      setAlertsLoading(false);
+    }
+  }, []);
 
   const load = useCallback(() => {
     api.get("/dashboard/summary").then(({ data }) => setS(data));
-    api.get("/alerts").then(({ data }) => setAlerts((prev) => ({ ...prev, ...data })));
-  }, []);
+    loadAlerts();
+  }, [loadAlerts]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+    // Keep an open dashboard reasonably fresh without polling aggressively.
+    const timer = window.setInterval(loadAlerts, 120000);
+    return () => window.clearInterval(timer);
+  }, [load, loadAlerts]);
 
   if (!s) return <div className="text-slate-500">Đang tải...</div>;
 
@@ -88,20 +111,43 @@ export default function Dashboard() {
             <p className="text-xs text-slate-500 mt-1">
               Theo lịch riêng của từng phòng · ngày hệ thống {alerts.as_of_date || "—"} {alerts.timezone ? `(${alerts.timezone})` : ""}
             </p>
+            <p className="text-[11px] text-slate-400 mt-1">
+              Cảnh báo quá hạn xuất hóa đơn chỉ được giữ tối đa 30 ngày.
+              {alertsUpdatedAt ? ` · Cập nhật lúc ${alertsUpdatedAt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })}` : ""}
+            </p>
           </div>
-          {invoiceAlertCount === 0 && (
-            <div className="inline-flex items-center gap-2 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1.5 text-xs font-semibold text-emerald-700">
-              <CheckCircle2 className="h-4 w-4" /> Không có cảnh báo cần xử lý
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadAlerts}
+              disabled={alertsLoading}
+              className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              title="Làm mới cảnh báo"
+              data-testid="refresh-billing-alerts"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${alertsLoading ? "animate-spin" : ""}`} />
+              {alertsLoading ? "Đang tải" : "Làm mới"}
+            </button>
+            {!alertsLoading && invoiceAlertCount === 0 && !alertsError && (
+              <div className="inline-flex items-center gap-2 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1.5 text-xs font-semibold text-emerald-700">
+                <CheckCircle2 className="h-4 w-4" /> Không có cảnh báo cần xử lý
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-          <AlertCounter icon={CalendarClock} label="Đến ngày xuất HĐ" count={issueDueToday.length} tone="sky" testId="count-invoice-issue-due" />
-          <AlertCounter icon={FileWarning} label="Quá hạn xuất HĐ" count={issueOverdue.length} tone="orange" testId="count-invoice-issue-overdue" />
-          <AlertCounter icon={CircleDollarSign} label="Đến hạn thu tiền" count={paymentDueToday.length} tone="amber" testId="count-payment-due" />
-          <AlertCounter icon={AlertTriangle} label="Quá hạn thu tiền" count={paymentOverdue.length} tone="rose" testId="count-payment-overdue" />
+          <AlertCounter icon={CalendarClock} label="Đến ngày xuất HĐ" count={alertsLoading ? "…" : issueDueToday.length} tone="sky" testId="count-invoice-issue-due" />
+          <AlertCounter icon={FileWarning} label="Quá hạn xuất HĐ" count={alertsLoading ? "…" : issueOverdue.length} tone="orange" testId="count-invoice-issue-overdue" />
+          <AlertCounter icon={CircleDollarSign} label="Đến hạn thu tiền" count={alertsLoading ? "…" : paymentDueToday.length} tone="amber" testId="count-payment-due" />
+          <AlertCounter icon={AlertTriangle} label="Quá hạn thu tiền" count={alertsLoading ? "…" : paymentOverdue.length} tone="rose" testId="count-payment-overdue" />
         </div>
+
+        {alertsError && (
+          <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+            {alertsError}
+          </div>
+        )}
 
         {invoiceAlertCount > 0 && (
           <div className="grid lg:grid-cols-2 gap-4 mt-5">
