@@ -1,6 +1,7 @@
 const fmt = (v) => (v == null || v === 0 ? "" : new Intl.NumberFormat("vi-VN").format(v));
 
 export function InvoiceLineTable({ inv, room, meter, paid, remaining }) {
+  const servicesTotal = (Number(inv.room_rent) || 0) + (Number(inv.electricity_amount) || 0) + (Number(inv.water_amount) || 0) + (Number(inv.service_amount) || 0);
   return (
     <table className="sheet tbl" style={{ marginTop: -1 }}>
       <thead>
@@ -24,39 +25,17 @@ export function InvoiceLineTable({ inv, room, meter, paid, remaining }) {
           <td>{fmt(meter?.unit_price || room?.electricity_price_per_kwh)}</td>
           <td className="right">{fmt(inv.electricity_amount)}</td>
         </tr>
-        <tr>
-          <td className="svc">Dịch vụ chung</td>
-          <td></td><td></td><td>1</td><td>Phòng</td>
-          <td>{fmt(room?.service_fee_per_room)}</td>
-          <td className="right">{fmt(inv.service_amount)}</td>
-        </tr>
-        <tr>
-          <td className="svc">Nước</td>
-          <td></td><td></td>
-          <td>{inv.tenants_count}</td>
-          <td>Người</td>
-          <td>{fmt(room?.water_price_per_person)}</td>
-          <td className="right">{fmt(inv.water_amount)}</td>
-        </tr>
-        <tr>
-          <td className="svc">Xe</td>
-          <td></td><td></td><td></td><td>Chiếc</td><td></td><td></td>
-        </tr>
-        <tr>
-          <td className="svc">Tiền phòng</td>
-          <td></td><td></td><td>1</td><td>Phòng</td>
-          <td>{fmt(inv.room_rent)}</td>
-          <td className="right">{fmt(inv.room_rent)}</td>
-        </tr>
-        <tr>
-          <td className="svc red">Tổng tiền</td>
-          <td colSpan={5}></td>
-          <td className="right red">{fmt(inv.total_amount + inv.discount_amount - inv.extra_amount)}</td>
-        </tr>
+        <tr><td className="svc">Dịch vụ chung</td><td></td><td></td><td>1</td><td>Phòng</td><td>{fmt(room?.service_fee_per_room)}</td><td className="right">{fmt(inv.service_amount)}</td></tr>
+        <tr><td className="svc">Nước</td><td></td><td></td><td>{inv.tenants_count}</td><td>Người</td><td>{fmt(room?.water_price_per_person)}</td><td className="right">{fmt(inv.water_amount)}</td></tr>
+        <tr><td className="svc">Xe</td><td></td><td></td><td></td><td>Chiếc</td><td></td><td></td></tr>
+        <tr><td className="svc">Tiền phòng</td><td></td><td></td><td>1</td><td>Phòng</td><td>{fmt(inv.room_rent)}</td><td className="right">{fmt(inv.room_rent)}</td></tr>
+        <tr><td className="svc">Tổng dịch vụ</td><td colSpan={5}></td><td className="right">{fmt(servicesTotal)}</td></tr>
         <tr><td className="svc">Thu thêm</td><td colSpan={5}></td><td className="right">{fmt(inv.extra_amount)}</td></tr>
-        <tr><td className="svc">Giảm Trừ</td><td colSpan={5}></td><td className="right">{fmt(inv.discount_amount)}</td></tr>
-        <tr><td className="svc">Đã trả</td><td colSpan={5}></td><td className="right">{fmt(paid)}</td></tr>
-        <tr><td className="svc red">Còn Lại</td><td colSpan={5}></td><td className="right red">{fmt(remaining)}</td></tr>
+        <tr><td className="svc">Giảm Trừ</td><td colSpan={5}></td><td className="right">{inv.discount_amount ? `-${fmt(inv.discount_amount)}` : ""}</td></tr>
+        {inv.previous_debt_amount > 0 && <tr><td className="svc red">Nợ kỳ trước</td><td colSpan={5}></td><td className="right red">{fmt(inv.previous_debt_amount)}</td></tr>}
+        <tr><td className="svc red">TỔNG PHẢI THU</td><td colSpan={5}></td><td className="right red">{fmt(inv.total_amount)}</td></tr>
+        <tr><td className="svc">Đã thu</td><td colSpan={5}></td><td className="right">{fmt(paid)}</td></tr>
+        <tr><td className="svc red">Còn nợ</td><td colSpan={5}></td><td className="right red">{fmt(remaining)}</td></tr>
       </tbody>
     </table>
   );
