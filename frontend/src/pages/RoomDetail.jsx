@@ -19,7 +19,7 @@ const emptyTenant = {
 const emptyMeter = { billing_month: new Date().toISOString().slice(0, 7), previous_reading: 0, current_reading: 0 };
 const emptyContract = {
   contract_code: "", start_date: new Date().toISOString().slice(0, 10),
-  end_date: "", deposit_amount: 0, rent_price: 0, note: "", tenant_ids: [],
+  end_date: "", deposit_amount: 0, rent_price: 0, invoice_issue_day: 1, note: "", tenant_ids: [],
 };
 const emptyPromo = {
   name: "", kind: "discount", value_type: "fixed", amount: 0,
@@ -40,7 +40,7 @@ export default function RoomDetail() {
   const [contractOpen, setContractOpen] = useState(false);
   const [contractForm, setContractForm] = useState(emptyContract);
   const [renewOpen, setRenewOpen] = useState(null);
-  const [renewForm, setRenewForm] = useState({ new_end_date: "", new_rent_price: 0 });
+  const [renewForm, setRenewForm] = useState({ new_end_date: "", new_rent_price: 0, new_invoice_issue_day: 1 });
   const [promos, setPromos] = useState([]);
   const [promoOpen, setPromoOpen] = useState(false);
   const [promoForm, setPromoForm] = useState(emptyPromo);
@@ -69,7 +69,7 @@ export default function RoomDetail() {
       billing_month: currentMonth,
       previous_reading: priorMeters[0]?.current_reading ?? 0,
     }));
-    if (room) setContractForm((f) => ({ ...f, rent_price: room.rent_price, deposit_amount: room.rent_price }));
+    if (room) setContractForm((f) => ({ ...f, rent_price: room.rent_price, deposit_amount: room.rent_price, invoice_issue_day: room.invoice_issue_day || 1 }));
   }, [rid]);
   useEffect(() => { load(); }, [load]);
 
@@ -120,14 +120,14 @@ export default function RoomDetail() {
       if (!contractForm.end_date) return toast.error("Chọn ngày kết thúc");
       await api.post("/contracts", { ...contractForm, room_id: rid });
       toast.success("Đã tạo hợp đồng");
-      setContractOpen(false); setContractForm({ ...emptyContract, rent_price: room.rent_price, deposit_amount: room.rent_price }); load();
+      setContractOpen(false); setContractForm({ ...emptyContract, rent_price: room.rent_price, deposit_amount: room.rent_price, invoice_issue_day: room.invoice_issue_day || 1 }); load();
     } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
   };
   const terminate = async (c) => {
     if (!window.confirm("Thanh lý hợp đồng? Phòng sẽ chuyển sang Trống.")) return;
     await api.post(`/contracts/${c.id}/terminate`); toast.success("Đã thanh lý"); load();
   };
-  const openRenew = (c) => { setRenewOpen(c); setRenewForm({ new_end_date: "", new_rent_price: c.rent_price }); };
+  const openRenew = (c) => { setRenewOpen(c); setRenewForm({ new_end_date: "", new_rent_price: c.rent_price, new_invoice_issue_day: c.invoice_issue_day || room?.invoice_issue_day || 1 }); };
   const doRenew = async () => {
     if (!renewForm.new_end_date) return toast.error("Chọn ngày hết hạn mới");
     await api.post(`/contracts/${renewOpen.id}/renew`, renewForm);

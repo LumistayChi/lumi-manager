@@ -78,7 +78,7 @@ export default function Dashboard() {
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-semibold truncate">Phòng {inv.room_name} · {inv.property_name}</div>
-                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · lịch xuất {inv.issue_date}{inv.has_draft ? " · đã có bản nháp" : ""}</div>
+                      <div className="text-[11px] text-slate-500">Tháng {inv.billing_month} · lịch phòng {inv.issue_date}{inv.has_draft ? " · đã có bản nháp" : ""}</div>
                     </div>
                     <div className="font-mono-tabular font-bold text-sky-700 text-xs shrink-0">{inv.days_late === 0 ? "Hôm nay" : `+${inv.days_late} ngày`}</div>
                   </Link>

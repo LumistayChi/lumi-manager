@@ -17,7 +17,7 @@ const STATUS = {
 const emptyRoom = {
   room_name: "", rent_price: 3500000,
   electricity_price_per_kwh: 3500, water_price_per_person: 100000,
-  service_fee_per_room: 100000, status: "available", note: "",
+  service_fee_per_room: 100000, invoice_issue_day: 1, status: "available", note: "",
 };
 
 const emptyOverride = {

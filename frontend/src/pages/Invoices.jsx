@@ -5,7 +5,6 @@ import { InvoiceGenerateDialog } from "./Invoices/InvoiceGenerateDialog";
 import { InvoiceFilters } from "./Invoices/InvoiceFilters";
 import { InvoiceTable } from "./Invoices/InvoiceTable";
 import { InvoiceDetailDialog } from "./Invoices/InvoiceDetailDialog";
-import { InvoiceSchedulePanel } from "./Invoices/InvoiceSchedulePanel";
 import { InvoicePaymentDialog } from "./Invoices/InvoicePaymentDialog";
 
 const STATUS = {
@@ -87,7 +86,7 @@ export default function Invoices() {
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">Hoá đơn hàng tháng</h1>
-          <p className="text-sm text-slate-500 mt-1">Theo dõi lịch phát hành, hạn thu, các lần thu thực tế và công nợ chuyển tiếp theo từng phòng.</p>
+          <p className="text-sm text-slate-500 mt-1">Theo dõi phát hành, hạn thu, các lần thu thực tế và công nợ. Ngày xuất hoá đơn được cấu hình riêng tại từng phòng.</p>
         </div>
         <InvoiceGenerateDialog
           open={open} setOpen={setOpen}
@@ -97,7 +96,6 @@ export default function Invoices() {
         />
       </div>
 
-      <InvoiceSchedulePanel properties={props} />
 
       <InvoiceFilters
         STATUS={STATUS} props={props} months={months}
