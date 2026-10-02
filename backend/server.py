@@ -9,6 +9,7 @@ import uuid
 import jwt
 import bcrypt
 from datetime import datetime, timezone, timedelta, date
+from zoneinfo import ZoneInfo
 import calendar
 from typing import List, Optional, Literal
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
@@ -41,8 +42,11 @@ SCHEMA_VERSION = "v2-2026-02"
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
+LOCAL_TIMEZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+
 def today() -> date:
-    return datetime.now(timezone.utc).date()
+    """Business date for LUMI STAY operations in Vietnam."""
+    return datetime.now(LOCAL_TIMEZONE).date()
 
 def new_id() -> str:
     return str(uuid.uuid4())
@@ -1371,7 +1375,15 @@ def _month_diff(m1: str, m2: str) -> int:
 
 @api.get("/alerts")
 async def get_alerts(user: dict = Depends(get_current_user)):
-    """Cảnh báo hợp đồng, lịch xuất hoá đơn và hoá đơn quá hạn thanh toán."""
+    """Operational alerts using Vietnam local date.
+
+    Invoice alerts are separated into four states so the dashboard can make the
+    action required explicit for every room:
+      1) invoice issue date is today and no issued invoice exists;
+      2) invoice issue date has passed and no issued invoice exists;
+      3) payment due date is today and the invoice still has an outstanding balance;
+      4) payment due date has passed and the invoice still has an outstanding balance.
+    """
     # Expiring contracts (<= 30 days)
     contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
     expiring = []
@@ -1396,27 +1408,31 @@ async def get_alerts(user: dict = Depends(get_current_user)):
     expiring.sort(key=lambda x: x.get("days_remaining") or 999)
 
     today_date = today()
-    today_str = today_date.isoformat()
-
-    # Missing invoice alerts use each room's recurring invoice day (default day 1).
-    # The contract term may override the room day. We check the current and
-    # immediately previous cycle so an invoice missed at month-end does not disappear.
-    missing_invoices = []
     current_month = today_date.strftime("%Y-%m")
+
+    # ------------------------------------------------------------------
+    # Invoice issue alerts, resolved per room / contract cycle.
+    # ------------------------------------------------------------------
+    invoice_issue_due_today = []
+    invoice_issue_overdue = []
     candidate_months = [current_month, _previous_billing_month(current_month)]
     rooms = await db.rooms.find({"status": {"$ne": "inactive"}}, {"_id": 0}).to_list(5000)
+
     for room in rooms:
         prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0})
         if not prop or prop.get("status") == "inactive":
             continue
+
         for month in candidate_months:
             contract = await contract_for_room_month(room["id"], month)
             if not contract:
                 continue
+
             schedule = await room_invoice_schedule(room["id"], month)
             issue_date = datetime.strptime(schedule["scheduled_issue_date"], "%Y-%m-%d").date()
             if issue_date > today_date:
                 continue
+
             issued = await db.invoices.find_one({
                 "room_id": room["id"],
                 "billing_month": month,
@@ -1424,16 +1440,19 @@ async def get_alerts(user: dict = Depends(get_current_user)):
             }, {"_id": 0})
             if issued:
                 continue
+
             draft = await db.invoices.find_one({
                 "room_id": room["id"],
                 "billing_month": month,
                 "status": "draft",
             }, {"_id": 0})
-            missing_invoices.append({
+
+            item = {
                 "property_id": room.get("property_id"),
                 "property_name": prop.get("name", ""),
                 "room_id": room["id"],
                 "room_name": room.get("room_name", "—"),
+                "contract_id": contract.get("id"),
                 "billing_month": month,
                 "invoice_issue_day": schedule["invoice_issue_day"],
                 "issue_date": schedule["scheduled_issue_date"],
@@ -1441,28 +1460,42 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                 "days_late": max(0, (today_date - issue_date).days),
                 "draft_invoice_id": draft.get("id") if draft else None,
                 "has_draft": bool(draft),
-            })
-    missing_invoices.sort(key=lambda x: (-x["days_late"], x["property_name"], x["room_name"], x["billing_month"]))
+            }
+            if issue_date == today_date:
+                invoice_issue_due_today.append(item)
+            else:
+                invoice_issue_overdue.append(item)
 
-    # Payment overdue alerts use due_date, not billing month.
+    issue_sort = lambda x: (x["property_name"], x["room_name"], x["billing_month"])
+    invoice_issue_due_today.sort(key=issue_sort)
+    invoice_issue_overdue.sort(key=lambda x: (-x["days_late"], *issue_sort(x)))
+
+    # ------------------------------------------------------------------
+    # Collection alerts for already-issued invoices with money outstanding.
+    # ------------------------------------------------------------------
     invs = await db.invoices.find(
         {"status": {"$in": ["issued", "overdue"]}}, {"_id": 0}
     ).to_list(5000)
-    overdue = []
+    payment_due_today = []
+    payment_overdue = []
+
     for inv in invs:
         inv = _invoice_response(inv)
-        if inv.get("outstanding_amount", 0) <= 0.01:
+        outstanding = inv.get("outstanding_amount", 0)
+        if outstanding <= 0.01:
             continue
-        # Once debt is moved into the next issued invoice, alert only on the new invoice.
+
+        # Once debt is carried into a later issued invoice, the newer invoice owns
+        # the receivable and only it should generate collection alerts.
         if await _active_carry_target(inv):
             continue
+
         due_date_raw = inv.get("due_date")
-        # Backfill invoices issued before room-level billing schedules existed.
         if not due_date_raw and inv.get("issued_at"):
             try:
                 if inv.get("scheduled_issue_date"):
-                    issue_date = datetime.strptime(inv["scheduled_issue_date"], "%Y-%m-%d").date()
-                    due_date_raw = (issue_date + timedelta(days=5)).isoformat()
+                    scheduled_issue = datetime.strptime(inv["scheduled_issue_date"], "%Y-%m-%d").date()
+                    due_date_raw = (scheduled_issue + timedelta(days=5)).isoformat()
                 else:
                     schedule = await room_invoice_schedule(inv["room_id"], inv["billing_month"])
                     due_date_raw = schedule["default_due_date"]
@@ -1471,34 +1504,58 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                 due_date_raw = None
         if not due_date_raw:
             continue
+
         try:
             due_date = datetime.strptime(due_date_raw, "%Y-%m-%d").date()
         except ValueError:
             continue
-        if due_date < today_date:
+
+        if due_date > today_date:
+            continue
+
+        room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
+        prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
+        item = {
+            "invoice_id": inv["id"],
+            "billing_month": inv["billing_month"],
+            "total_amount": inv["total_amount"],
+            "amount_paid": inv.get("amount_paid", 0),
+            "outstanding_amount": outstanding,
+            "issued_at": inv.get("issued_at"),
+            "due_date": due_date_raw,
+            "days_overdue": max(0, (today_date - due_date).days),
+            "room_id": inv["room_id"],
+            "room_name": room.get("room_name") if room else "—",
+            "property_name": prop.get("name") if prop else "",
+        }
+
+        if due_date == today_date:
+            # A manually changed due date can move an invoice back from overdue to due today.
+            if inv.get("status") == "overdue":
+                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "issued"}})
+            payment_due_today.append(item)
+        else:
             if inv.get("status") != "overdue":
                 await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "overdue"}})
-                inv["status"] = "overdue"
-            room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
-            prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
-            overdue.append({
-                "invoice_id": inv["id"],
-                "billing_month": inv["billing_month"],
-                "total_amount": inv["total_amount"],
-                "amount_paid": inv.get("amount_paid", 0),
-                "outstanding_amount": inv.get("outstanding_amount", inv["total_amount"]),
-                "issued_at": inv.get("issued_at"),
-                "due_date": due_date_raw,
-                "days_overdue": (today_date - due_date).days,
-                "room_id": inv["room_id"],
-                "room_name": room.get("room_name") if room else "—",
-                "property_name": prop.get("name") if prop else "",
-            })
-    overdue.sort(key=lambda x: -x["days_overdue"])
+            payment_overdue.append(item)
+
+    payment_due_today.sort(key=lambda x: (x["property_name"], x["room_name"], x["billing_month"]))
+    payment_overdue.sort(key=lambda x: (-x["days_overdue"], x["property_name"], x["room_name"]))
+
+    # Keep the previous response keys for compatibility with any older frontend.
+    missing_invoices = invoice_issue_due_today + invoice_issue_overdue
+    overdue_invoices = payment_overdue
+
     return {
+        "as_of_date": today_date.isoformat(),
+        "timezone": "Asia/Ho_Chi_Minh",
         "expiring_contracts": expiring,
+        "invoice_issue_due_today": invoice_issue_due_today,
+        "invoice_issue_overdue": invoice_issue_overdue,
+        "payment_due_today": payment_due_today,
+        "payment_overdue": payment_overdue,
         "missing_invoices": missing_invoices,
-        "overdue_invoices": overdue,
+        "overdue_invoices": overdue_invoices,
     }
 
 # ------------------- Dashboard -------------------
