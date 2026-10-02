@@ -11,6 +11,8 @@ export function RoomHeader({ room, activeTenants, activeContract, waterPreview }
             <span>Điện: <b className="font-mono-tabular text-slate-900">{fmtVND(room.electricity_price_per_kwh)}/kWh</b></span>
             <span>Nước: <b className="font-mono-tabular text-slate-900">{fmtVND(room.water_price_per_person)}/người</b></span>
             <span>DV: <b className="font-mono-tabular text-slate-900">{fmtVND(room.service_fee_per_room)}</b></span>
+            <span>Xuất HĐ: <b className="font-mono-tabular text-sky-700">ngày {activeContract?.invoice_issue_day || room.invoice_issue_day || 1}</b></span>
+            <span>Hạn thu: <b className="font-mono-tabular text-slate-900">+5 ngày</b></span>
           </div>
         </div>
         <div className="flex gap-3 flex-wrap">

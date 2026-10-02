@@ -29,6 +29,11 @@ export function ContractsTab({
                 <div><Label>Ngày kết thúc</Label><Input type="date" value={contractForm.end_date} onChange={(e) => setContractForm({ ...contractForm, end_date: e.target.value })} data-testid="room-contract-end" /></div>
                 <div><Label>Giá thuê (₫/tháng)</Label><Input type="number" value={contractForm.rent_price} onChange={(e) => setContractForm({ ...contractForm, rent_price: +e.target.value })} /></div>
                 <div><Label>Tiền cọc (₫)</Label><Input type="number" value={contractForm.deposit_amount} onChange={(e) => setContractForm({ ...contractForm, deposit_amount: +e.target.value })} /></div>
+                <div>
+                  <Label>Ngày xuất hoá đơn / tháng</Label>
+                  <Input type="number" min={1} max={31} value={contractForm.invoice_issue_day || 1} onChange={(e) => setContractForm({ ...contractForm, invoice_issue_day: Math.min(31, Math.max(1, +e.target.value || 1)) })} />
+                  <div className="text-[10px] text-slate-500 mt-1">Mặc định theo phòng. Có thể đổi cho kỳ hợp đồng mới.</div>
+                </div>
               </div>
               <div>
                 <Label>Chọn khách của phòng</Label>
@@ -68,6 +73,7 @@ export function ContractsTab({
               <div><div className="text-slate-500 text-xs">Tiền cọc</div><div className="font-mono-tabular font-bold">{fmtVND(c.deposit_amount)}</div></div>
               <div><div className="text-slate-500 text-xs">Giá thuê</div><div className="font-mono-tabular font-bold">{fmtVND(c.rent_price)}</div></div>
               <div><div className="text-slate-500 text-xs">Khách thuê</div><div>{c.tenant_ids?.length || 0} người</div></div>
+              <div><div className="text-slate-500 text-xs">Chu kỳ hoá đơn</div><div className="font-mono-tabular font-semibold">Ngày {c.invoice_issue_day || room.invoice_issue_day || 1} · hạn +5 ngày</div></div>
             </div>
             {(c.display_status === "active" || c.display_status === "expiring_soon") && (
               <div className="mt-4 flex gap-2">
