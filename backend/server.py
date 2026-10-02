@@ -5,6 +5,7 @@ load_dotenv(ROOT_DIR / '.env')
 
 import os
 import logging
+import asyncio
 import uuid
 import jwt
 import bcrypt
@@ -17,6 +18,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import UpdateOne
 from pydantic import BaseModel, Field, EmailStr
 
 # ------------------- DB -------------------
@@ -723,8 +725,23 @@ async def _previous_invoice_debt(room_id: str, billing_month: str) -> tuple[floa
 
 
 async def _backfill_invoice_payment_fields():
-    """Make legacy invoices compatible with partial payments without changing their economic meaning."""
-    invoices = await db.invoices.find({}, {"_id": 0}).to_list(10000)
+    """Backfill legacy payment fields efficiently and idempotently.
+
+    Only invoices that are missing one of the new fields are loaded, then all
+    changes are written in one unordered bulk operation. This keeps Render cold
+    starts fast after the first migration.
+    """
+    missing_filter = {
+        "$or": [
+            {"previous_debt_amount": {"$exists": False}},
+            {"current_charges_amount": {"$exists": False}},
+            {"amount_paid": {"$exists": False}},
+            {"outstanding_amount": {"$exists": False}},
+            {"payment_history": {"$exists": False}},
+        ]
+    }
+    invoices = await db.invoices.find(missing_filter, {"_id": 0}).to_list(10000)
+    ops = []
     for inv in invoices:
         total = max(0.0, float(inv.get("total_amount") or 0))
         previous_debt = max(0.0, float(inv.get("previous_debt_amount") or 0))
@@ -736,12 +753,14 @@ async def _backfill_invoice_payment_fields():
             patch["current_charges_amount"] = max(0.0, total - previous_debt)
         if "amount_paid" not in inv:
             patch["amount_paid"] = min(total, amount_paid)
-        if "outstanding_amount" not in inv or abs(float(inv.get("outstanding_amount") or 0) - max(0.0, total - amount_paid)) > 0.01:
+        if "outstanding_amount" not in inv:
             patch["outstanding_amount"] = max(0.0, total - amount_paid)
         if "payment_history" not in inv:
             patch["payment_history"] = []
-        if patch:
-            await db.invoices.update_one({"id": inv["id"]}, {"$set": patch})
+        if patch and inv.get("id"):
+            ops.append(UpdateOne({"id": inv["id"]}, {"$set": patch}))
+    if ops:
+        await db.invoices.bulk_write(ops, ordered=False)
 
 
 # ------------------- Invoice schedules -------------------
@@ -1373,95 +1392,176 @@ def _month_diff(m1: str, m2: str) -> int:
     except Exception:
         return 0
 
+
+def _contract_for_month_loaded(contracts_by_room: dict, room_id: str, billing_month: str) -> Optional[dict]:
+    """Resolve a room contract for a month from already-loaded data (no DB round trips)."""
+    first, last = _month_bounds(billing_month)
+    for contract in contracts_by_room.get(room_id, []):
+        start = contract.get("start_date") or "9999-12-31"
+        end = contract.get("end_date") or "0000-01-01"
+        if start > last or end < first:
+            continue
+        effective_end = end
+        if contract.get("status") == "terminated" and contract.get("terminated_at"):
+            effective_end = min(effective_end, contract["terminated_at"][:10])
+        if effective_end >= first:
+            return contract
+    return None
+
+
+def _room_schedule_loaded(room: dict, contract: Optional[dict], billing_month: str) -> dict:
+    """Compute the billing schedule from loaded room/contract data."""
+    issue_day = (contract or {}).get("invoice_issue_day") or room.get("invoice_issue_day") or 1
+    issue_date = _invoice_date_for_month(billing_month, issue_day)
+    if contract and contract.get("start_date", "")[:7] == billing_month:
+        try:
+            contract_start = datetime.strptime(contract["start_date"], "%Y-%m-%d").date()
+            if contract_start > issue_date:
+                issue_date = contract_start
+        except (ValueError, TypeError):
+            pass
+    return {
+        "invoice_issue_day": int(issue_day),
+        "scheduled_issue_date": issue_date.isoformat(),
+        "default_due_date": (issue_date + timedelta(days=5)).isoformat(),
+    }
+
 @api.get("/alerts")
 async def get_alerts(user: dict = Depends(get_current_user)):
-    """Operational alerts using Vietnam local date.
+    """Fast operational alert snapshot for the dashboard.
 
-    Invoice alerts are separated into four states so the dashboard can make the
-    action required explicit for every room:
-      1) invoice issue date is today and no issued invoice exists;
-      2) invoice issue date has passed and no issued invoice exists;
-      3) payment due date is today and the invoice still has an outstanding balance;
-      4) payment due date has passed and the invoice still has an outstanding balance.
+    Important behavior:
+    - Business date is Asia/Ho_Chi_Minh.
+    - Missing invoice warnings are kept only through day 30 after the scheduled
+      issue date. From day 31 onward they are intentionally removed from the
+      dashboard so old missing invoices do not crowd out current work.
+    - Data is loaded in a handful of bulk MongoDB queries instead of performing
+      one query per room/invoice (the previous N+1 pattern).
     """
-    # Expiring contracts (<= 30 days)
-    contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
-    expiring = []
-    for c in contracts:
-        c2 = await compute_contract_status(c)
-        if c2["display_status"] == "expiring_soon":
-            room = await db.rooms.find_one({"id": c["room_id"]}, {"_id": 0})
-            prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
-            tenant_names = []
-            for tid in c.get("tenant_ids", []):
-                t = await db.tenants.find_one({"id": tid}, {"_id": 0})
-                if t:
-                    tenant_names.append(t.get("full_name"))
-            expiring.append({
-                "contract_id": c["id"], "contract_code": c.get("contract_code"),
-                "end_date": c["end_date"], "days_remaining": c2["days_remaining"],
-                "room_id": room["id"] if room else None,
-                "room_name": room.get("room_name") if room else "—",
-                "property_name": prop.get("name") if prop else "",
-                "tenant_names": tenant_names,
-            })
-    expiring.sort(key=lambda x: x.get("days_remaining") or 999)
-
     today_date = today()
     current_month = today_date.strftime("%Y-%m")
+    candidate_months = [current_month, _previous_billing_month(current_month)]
 
-    # ------------------------------------------------------------------
-    # Invoice issue alerts, resolved per room / contract cycle.
-    # ------------------------------------------------------------------
+    # Load the core dashboard datasets concurrently. This is intentionally broad
+    # and then resolved in memory; for LUMI's portfolio this is much faster than
+    # hundreds of network round-trips to MongoDB Atlas.
+    props, rooms, contracts, tenants, issue_invoices, collection_invoices = await asyncio.gather(
+        db.properties.find({}, {"_id": 0}).to_list(2000),
+        db.rooms.find({}, {"_id": 0}).to_list(5000),
+        db.contracts.find(
+            {"status": {"$in": ["active", "terminated"]}}, {"_id": 0}
+        ).to_list(10000),
+        db.tenants.find({}, {"_id": 0, "id": 1, "full_name": 1}).to_list(10000),
+        db.invoices.find(
+            {
+                "billing_month": {"$in": candidate_months},
+                "status": {"$in": ["draft", "issued", "paid", "overdue"]},
+            },
+            {"_id": 0},
+        ).to_list(10000),
+        db.invoices.find(
+            {
+                "status": {"$in": ["issued", "overdue"]},
+                "$or": [
+                    {"due_date": {"$lte": today_date.isoformat()}},
+                    {"due_date": {"$in": [None, ""]}},
+                ],
+            },
+            {"_id": 0},
+        ).to_list(10000),
+    )
+
+    prop_by_id = {p.get("id"): p for p in props}
+    room_by_id = {r.get("id"): r for r in rooms}
+    tenant_by_id = {t.get("id"): t for t in tenants}
+    contracts_by_room = {}
+    for contract in contracts:
+        contracts_by_room.setdefault(contract.get("room_id"), []).append(contract)
+    for room_contracts in contracts_by_room.values():
+        room_contracts.sort(
+            key=lambda c: (c.get("start_date") or "", c.get("created_at") or ""),
+            reverse=True,
+        )
+
+    # ---------------- Contract expiry alerts ----------------
+    expiring = []
+    for contract in contracts:
+        if contract.get("status") != "active":
+            continue
+        c2 = await compute_contract_status(dict(contract))
+        if c2.get("display_status") != "expiring_soon":
+            continue
+        room = room_by_id.get(contract.get("room_id"))
+        prop = prop_by_id.get((room or {}).get("property_id"))
+        tenant_names = [
+            tenant_by_id[tid].get("full_name")
+            for tid in contract.get("tenant_ids", [])
+            if tid in tenant_by_id
+        ]
+        expiring.append({
+            "contract_id": contract.get("id"),
+            "contract_code": contract.get("contract_code"),
+            "end_date": contract.get("end_date"),
+            "days_remaining": c2.get("days_remaining"),
+            "room_id": (room or {}).get("id"),
+            "room_name": (room or {}).get("room_name", "—"),
+            "property_name": (prop or {}).get("name", ""),
+            "tenant_names": tenant_names,
+        })
+    expiring.sort(key=lambda x: x.get("days_remaining") if x.get("days_remaining") is not None else 999)
+
+    # ---------------- Invoice issue alerts ----------------
+    # One lookup table replaces two invoice queries for every room/month.
+    issue_state = {}
+    for inv in issue_invoices:
+        key = (inv.get("room_id"), inv.get("billing_month"))
+        state = issue_state.setdefault(key, {"issued": None, "draft": None})
+        if inv.get("status") == "draft":
+            state["draft"] = inv
+        elif inv.get("status") in ("issued", "paid", "overdue"):
+            state["issued"] = inv
+
     invoice_issue_due_today = []
     invoice_issue_overdue = []
-    candidate_months = [current_month, _previous_billing_month(current_month)]
-    rooms = await db.rooms.find({"status": {"$ne": "inactive"}}, {"_id": 0}).to_list(5000)
-
     for room in rooms:
-        prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0})
+        if room.get("status") == "inactive":
+            continue
+        prop = prop_by_id.get(room.get("property_id"))
         if not prop or prop.get("status") == "inactive":
             continue
 
         for month in candidate_months:
-            contract = await contract_for_room_month(room["id"], month)
+            contract = _contract_for_month_loaded(contracts_by_room, room.get("id"), month)
             if not contract:
                 continue
-
-            schedule = await room_invoice_schedule(room["id"], month)
+            schedule = _room_schedule_loaded(room, contract, month)
             issue_date = datetime.strptime(schedule["scheduled_issue_date"], "%Y-%m-%d").date()
-            if issue_date > today_date:
+            days_late = (today_date - issue_date).days
+            if days_late < 0:
+                continue
+            # Requirement: remove missing-invoice warnings after they are >30 days overdue.
+            if days_late > 30:
                 continue
 
-            issued = await db.invoices.find_one({
-                "room_id": room["id"],
-                "billing_month": month,
-                "status": {"$in": ["issued", "paid", "overdue"]},
-            }, {"_id": 0})
-            if issued:
+            state = issue_state.get((room.get("id"), month), {})
+            if state.get("issued"):
                 continue
-
-            draft = await db.invoices.find_one({
-                "room_id": room["id"],
-                "billing_month": month,
-                "status": "draft",
-            }, {"_id": 0})
-
+            draft = state.get("draft")
             item = {
                 "property_id": room.get("property_id"),
                 "property_name": prop.get("name", ""),
-                "room_id": room["id"],
+                "room_id": room.get("id"),
                 "room_name": room.get("room_name", "—"),
                 "contract_id": contract.get("id"),
                 "billing_month": month,
                 "invoice_issue_day": schedule["invoice_issue_day"],
                 "issue_date": schedule["scheduled_issue_date"],
                 "default_due_date": schedule["default_due_date"],
-                "days_late": max(0, (today_date - issue_date).days),
+                "days_late": max(0, days_late),
                 "draft_invoice_id": draft.get("id") if draft else None,
                 "has_draft": bool(draft),
             }
-            if issue_date == today_date:
+            if days_late == 0:
                 invoice_issue_due_today.append(item)
             else:
                 invoice_issue_overdue.append(item)
@@ -1470,24 +1570,31 @@ async def get_alerts(user: dict = Depends(get_current_user)):
     invoice_issue_due_today.sort(key=issue_sort)
     invoice_issue_overdue.sort(key=lambda x: (-x["days_late"], *issue_sort(x)))
 
-    # ------------------------------------------------------------------
-    # Collection alerts for already-issued invoices with money outstanding.
-    # ------------------------------------------------------------------
-    invs = await db.invoices.find(
-        {"status": {"$in": ["issued", "overdue"]}}, {"_id": 0}
-    ).to_list(5000)
+    # ---------------- Collection alerts ----------------
+    # Resolve carry-forward targets with one bulk query instead of one lookup per invoice.
+    carry_target_ids = {
+        inv.get("debt_carried_to_invoice_id")
+        for inv in collection_invoices
+        if inv.get("debt_carried_to_invoice_id")
+    }
+    live_carry_target_ids = set()
+    if carry_target_ids:
+        targets = await db.invoices.find(
+            {"id": {"$in": list(carry_target_ids)}, "status": {"$ne": "cancelled"}},
+            {"_id": 0, "id": 1},
+        ).to_list(len(carry_target_ids))
+        live_carry_target_ids = {t.get("id") for t in targets}
+
     payment_due_today = []
     payment_overdue = []
+    invoice_patches = {}
 
-    for inv in invs:
-        inv = _invoice_response(inv)
+    for raw_inv in collection_invoices:
+        inv = _invoice_response(raw_inv)
         outstanding = inv.get("outstanding_amount", 0)
         if outstanding <= 0.01:
             continue
-
-        # Once debt is carried into a later issued invoice, the newer invoice owns
-        # the receivable and only it should generate collection alerts.
-        if await _active_carry_target(inv):
+        if inv.get("debt_carried_to_invoice_id") in live_carry_target_ids:
             continue
 
         due_date_raw = inv.get("due_date")
@@ -1497,10 +1604,13 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                     scheduled_issue = datetime.strptime(inv["scheduled_issue_date"], "%Y-%m-%d").date()
                     due_date_raw = (scheduled_issue + timedelta(days=5)).isoformat()
                 else:
-                    schedule = await room_invoice_schedule(inv["room_id"], inv["billing_month"])
-                    due_date_raw = schedule["default_due_date"]
-                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"due_date": due_date_raw}})
-            except (ValueError, TypeError, HTTPException):
+                    room = room_by_id.get(inv.get("room_id"))
+                    if room:
+                        contract = _contract_for_month_loaded(contracts_by_room, room.get("id"), inv.get("billing_month"))
+                        due_date_raw = _room_schedule_loaded(room, contract, inv.get("billing_month"))["default_due_date"]
+                if due_date_raw:
+                    invoice_patches.setdefault(inv.get("id"), {})["due_date"] = due_date_raw
+            except (ValueError, TypeError):
                 due_date_raw = None
         if not due_date_raw:
             continue
@@ -1509,73 +1619,96 @@ async def get_alerts(user: dict = Depends(get_current_user)):
             due_date = datetime.strptime(due_date_raw, "%Y-%m-%d").date()
         except ValueError:
             continue
-
         if due_date > today_date:
             continue
 
-        room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
-        prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0}) if room else None
+        room = room_by_id.get(inv.get("room_id"))
+        prop = prop_by_id.get((room or {}).get("property_id"))
         item = {
-            "invoice_id": inv["id"],
-            "billing_month": inv["billing_month"],
-            "total_amount": inv["total_amount"],
+            "invoice_id": inv.get("id"),
+            "billing_month": inv.get("billing_month"),
+            "total_amount": inv.get("total_amount", 0),
             "amount_paid": inv.get("amount_paid", 0),
             "outstanding_amount": outstanding,
             "issued_at": inv.get("issued_at"),
             "due_date": due_date_raw,
             "days_overdue": max(0, (today_date - due_date).days),
-            "room_id": inv["room_id"],
-            "room_name": room.get("room_name") if room else "—",
-            "property_name": prop.get("name") if prop else "",
+            "room_id": inv.get("room_id"),
+            "room_name": (room or {}).get("room_name", "—"),
+            "property_name": (prop or {}).get("name", ""),
         }
 
         if due_date == today_date:
-            # A manually changed due date can move an invoice back from overdue to due today.
             if inv.get("status") == "overdue":
-                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "issued"}})
+                invoice_patches.setdefault(inv.get("id"), {})["status"] = "issued"
             payment_due_today.append(item)
         else:
             if inv.get("status") != "overdue":
-                await db.invoices.update_one({"id": inv["id"]}, {"$set": {"status": "overdue"}})
+                invoice_patches.setdefault(inv.get("id"), {})["status"] = "overdue"
             payment_overdue.append(item)
+
+    if invoice_patches:
+        await db.invoices.bulk_write([
+            UpdateOne({"id": iid}, {"$set": patch})
+            for iid, patch in invoice_patches.items()
+            if iid and patch
+        ], ordered=False)
 
     payment_due_today.sort(key=lambda x: (x["property_name"], x["room_name"], x["billing_month"]))
     payment_overdue.sort(key=lambda x: (-x["days_overdue"], x["property_name"], x["room_name"]))
 
-    # Keep the previous response keys for compatibility with any older frontend.
     missing_invoices = invoice_issue_due_today + invoice_issue_overdue
-    overdue_invoices = payment_overdue
-
     return {
         "as_of_date": today_date.isoformat(),
         "timezone": "Asia/Ho_Chi_Minh",
+        "issue_overdue_retention_days": 30,
         "expiring_contracts": expiring,
         "invoice_issue_due_today": invoice_issue_due_today,
         "invoice_issue_overdue": invoice_issue_overdue,
         "payment_due_today": payment_due_today,
         "payment_overdue": payment_overdue,
         "missing_invoices": missing_invoices,
-        "overdue_invoices": overdue_invoices,
+        "overdue_invoices": payment_overdue,
     }
 
 # ------------------- Dashboard -------------------
 @api.get("/dashboard/summary")
 async def dashboard(user: dict = Depends(get_current_user)):
-    props = await db.properties.count_documents({"status": "active"})
-    rooms_total = await db.rooms.count_documents({})
-    rooms_occupied = await db.rooms.count_documents({"status": "occupied"})
-    rooms_available = await db.rooms.count_documents({"status": "available"})
-    rooms_maintenance = await db.rooms.count_documents({"status": "maintenance"})
+    # Independent reads run concurrently to minimize Atlas network latency.
+    (
+        props, rooms_total, rooms_occupied, rooms_available, rooms_maintenance,
+        contracts, finance_invoices, tenants_staying,
+    ) = await asyncio.gather(
+        db.properties.count_documents({"status": "active"}),
+        db.rooms.count_documents({}),
+        db.rooms.count_documents({"status": "occupied"}),
+        db.rooms.count_documents({"status": "available"}),
+        db.rooms.count_documents({"status": "maintenance"}),
+        db.contracts.find({"status": "active"}, {"_id": 0}).to_list(5000),
+        db.invoices.find({"status": {"$ne": "cancelled"}}, {"_id": 0}).to_list(10000),
+        db.tenants.count_documents({"status": "staying"}),
+    )
 
-    # expiring contracts
-    contracts = await db.contracts.find({"status": "active"}, {"_id": 0}).to_list(2000)
     expiring = 0
-    for c in contracts:
-        c2 = await compute_contract_status(c)
-        if c2["display_status"] == "expiring_soon":
+    for contract in contracts:
+        c2 = await compute_contract_status(contract)
+        if c2.get("display_status") == "expiring_soon":
             expiring += 1
 
-    finance_invoices = await db.invoices.find({"status": {"$ne": "cancelled"}}, {"_id": 0}).to_list(10000)
+    # Resolve every carry-forward target in one query instead of one query per invoice.
+    carry_target_ids = {
+        inv.get("debt_carried_to_invoice_id")
+        for inv in finance_invoices
+        if inv.get("debt_carried_to_invoice_id")
+    }
+    live_carry_target_ids = set()
+    if carry_target_ids:
+        targets = await db.invoices.find(
+            {"id": {"$in": list(carry_target_ids)}, "status": {"$ne": "cancelled"}},
+            {"_id": 0, "id": 1},
+        ).to_list(len(carry_target_ids))
+        live_carry_target_ids = {t.get("id") for t in targets}
+
     revenue_paid = 0.0
     revenue_unpaid = 0.0
     unpaid_count = 0
@@ -1585,22 +1718,25 @@ async def dashboard(user: dict = Depends(get_current_user)):
         if inv.get("status") == "draft":
             continue
         revenue_paid += inv.get("amount_paid", 0)
-        carry_target = await _active_carry_target(inv)
-        active_outstanding = 0.0 if carry_target else inv.get("outstanding_amount", 0)
+        active_outstanding = (
+            0.0
+            if inv.get("debt_carried_to_invoice_id") in live_carry_target_ids
+            else inv.get("outstanding_amount", 0)
+        )
         if active_outstanding > 0.01:
             revenue_unpaid += active_outstanding
             unpaid_count += 1
         month = inv.get("billing_month")
         if month:
             m = monthly_map.setdefault(month, {"total": 0.0, "paid": 0.0})
-            # Revenue by month excludes debt brought forward to avoid double-counting billed revenue.
-            m["total"] += inv.get("current_charges_amount", max(0.0, inv.get("total_amount", 0) - inv.get("previous_debt_amount", 0)))
+            m["total"] += inv.get(
+                "current_charges_amount",
+                max(0.0, inv.get("total_amount", 0) - inv.get("previous_debt_amount", 0)),
+            )
             m["paid"] += inv.get("amount_paid", 0)
     monthly = [{"month": month, **vals} for month, vals in sorted(monthly_map.items())]
 
-    tenants_staying = await db.tenants.count_documents({"status": "staying"})
     occupancy = round(rooms_occupied / rooms_total * 100) if rooms_total else 0
-
     return {
         "properties": props,
         "rooms_total": rooms_total,
@@ -1872,16 +2008,31 @@ async def seed_notifications(contracts, occupied_rooms):
 
 
 async def backfill_room_invoice_days():
-    """One-time-compatible defaults for data created before room billing cycles existed."""
+    """Set legacy room/contract billing days without N+1 database queries."""
     await db.rooms.update_many(
         {"invoice_issue_day": {"$exists": False}},
         {"$set": {"invoice_issue_day": 1}},
     )
-    contracts = await db.contracts.find({"invoice_issue_day": {"$exists": False}}, {"_id": 0}).to_list(10000)
-    for contract in contracts:
-        room = await db.rooms.find_one({"id": contract.get("room_id")}, {"_id": 0})
-        issue_day = int((room or {}).get("invoice_issue_day") or 1)
-        await db.contracts.update_one({"id": contract["id"]}, {"$set": {"invoice_issue_day": issue_day}})
+    contracts = await db.contracts.find(
+        {"invoice_issue_day": {"$exists": False}}, {"_id": 0, "id": 1, "room_id": 1}
+    ).to_list(10000)
+    if not contracts:
+        return
+    room_ids = list({c.get("room_id") for c in contracts if c.get("room_id")})
+    rooms = await db.rooms.find(
+        {"id": {"$in": room_ids}}, {"_id": 0, "id": 1, "invoice_issue_day": 1}
+    ).to_list(len(room_ids) or 1)
+    issue_day_by_room = {r.get("id"): int(r.get("invoice_issue_day") or 1) for r in rooms}
+    ops = [
+        UpdateOne(
+            {"id": contract["id"]},
+            {"$set": {"invoice_issue_day": issue_day_by_room.get(contract.get("room_id"), 1)}},
+        )
+        for contract in contracts
+        if contract.get("id")
+    ]
+    if ops:
+        await db.contracts.bulk_write(ops, ordered=False)
 
 
 async def seed_data():
@@ -1907,8 +2058,25 @@ async def seed_data():
 
     logger.info("Seed v2 completed.")
 
+async def ensure_query_indexes():
+    """Indexes used by dashboard, billing schedules and receivables."""
+    await asyncio.gather(
+        db.rooms.create_index([("id", 1)]),
+        db.rooms.create_index([("property_id", 1), ("status", 1)]),
+        db.properties.create_index([("id", 1)]),
+        db.contracts.create_index([("room_id", 1), ("status", 1), ("start_date", -1), ("end_date", 1)]),
+        db.invoices.create_index([("room_id", 1), ("billing_month", 1), ("status", 1)]),
+        db.invoices.create_index([("status", 1), ("due_date", 1)]),
+        db.invoices.create_index([("id", 1)]),
+        db.tenants.create_index([("id", 1)]),
+    )
+
+
 @app.on_event("startup")
 async def startup():
+    # Index creation is idempotent. Backfills only touch legacy records that still
+    # miss fields, keeping subsequent Render cold starts lightweight.
+    await ensure_query_indexes()
     await seed_data()
     await backfill_room_invoice_days()
     await _backfill_invoice_payment_fields()
