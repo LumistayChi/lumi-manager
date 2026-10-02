@@ -38,7 +38,7 @@ APP_ENV = os.environ.get("APP_ENV", "development").lower()
 ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").lower() == "true"
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true" if APP_ENV == "production" else "false").lower() == "true"
 
-SCHEMA_VERSION = "v2-2026-02"
+SCHEMA_VERSION = "v2-2026-10-invoice-finance-opt"
 
 # ------------------- Helpers -------------------
 def now_iso() -> str:
@@ -817,10 +817,76 @@ async def delete_invoice_schedule(pid: str, billing_month: str, user: dict = Dep
     return {"ok": True}
 
 # ------------------- Invoices -------------------
+@api.get("/invoices/meta")
+async def invoice_list_meta(user: dict = Depends(get_current_user)):
+    """Lightweight reference data for the invoice screen.
+
+    This avoids calling /rooms, which also calculates tenant counts for every room,
+    when the invoice list only needs room/property labels.
+    """
+    properties_task = db.properties.find(
+        {}, {"_id": 0, "id": 1, "name": 1, "address": 1, "status": 1}
+    ).sort("name", 1).to_list(1000)
+    rooms_task = db.rooms.find(
+        {}, {"_id": 0, "id": 1, "room_name": 1, "property_id": 1, "status": 1, "invoice_issue_day": 1}
+    ).sort([("property_id", 1), ("room_name", 1)]).to_list(10000)
+    months_task = db.invoices.distinct("billing_month")
+    properties, rooms, months = await asyncio.gather(properties_task, rooms_task, months_task)
+    months = sorted([m for m in months if isinstance(m, str) and len(m) == 7], reverse=True)
+    return {"properties": properties, "rooms": rooms, "months": months}
+
+
 @api.get("/invoices")
-async def list_invoices(user: dict = Depends(get_current_user)):
-    docs = await db.invoices.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)
-    return [_invoice_response(doc) for doc in docs]
+async def list_invoices(
+    billing_month: Optional[str] = None,
+    status: Optional[str] = None,
+    property_id: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 50,
+    user: dict = Depends(get_current_user),
+):
+    """Server-side filtered and paginated invoice list.
+
+    The old screen downloaded thousands of complete invoice documents (including
+    payment history) and filtered them in the browser. This endpoint only returns
+    the requested page and leaves large detail fields for GET /invoices/{id}.
+    """
+    page = max(1, int(page or 1))
+    page_size = min(200, max(10, int(page_size or 50)))
+    filt = {}
+    if billing_month and billing_month != "all":
+        filt["billing_month"] = billing_month
+    if status and status != "all":
+        if status not in {"draft", "issued", "paid", "overdue", "cancelled"}:
+            raise HTTPException(400, "Trạng thái hoá đơn không hợp lệ")
+        filt["status"] = status
+    if property_id and property_id != "all":
+        filt["property_id"] = property_id
+
+    projection = {
+        "_id": 0,
+        # These arrays can grow over time and are only needed in the detail dialog.
+        "payment_history": 0,
+        "applied_promotions": 0,
+    }
+    cursor = (
+        db.invoices.find(filt, projection)
+        .sort([("billing_month", -1), ("created_at", -1)])
+        .skip((page - 1) * page_size)
+        .limit(page_size)
+    )
+    total_task = db.invoices.count_documents(filt)
+    docs_task = cursor.to_list(page_size)
+    total, docs = await asyncio.gather(total_task, docs_task)
+    total_pages = max(1, (total + page_size - 1) // page_size) if total else 1
+    return {
+        "items": [_invoice_response(doc) for doc in docs],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+    }
+
 
 @api.get("/invoices/{iid}")
 async def get_invoice(iid: str, user: dict = Depends(get_current_user)):
@@ -906,7 +972,8 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     schedule = await room_invoice_schedule(data.room_id, data.billing_month)
     doc = {
         "id": new_id(), "created_at": now_iso(),
-        "room_id": data.room_id, "contract_id": contract["id"] if contract else None,
+        "room_id": data.room_id, "property_id": room.get("property_id"),
+        "contract_id": contract["id"] if contract else None,
         "billing_month": data.billing_month,
         "invoice_issue_day": schedule["invoice_issue_day"],
         "scheduled_issue_date": schedule["scheduled_issue_date"],
@@ -1154,56 +1221,127 @@ async def delete_property_expense(eid: str, user: dict = Depends(get_current_use
 
 @api.get("/finance/monthly")
 async def monthly_property_finance(billing_month: str, user: dict = Depends(get_current_user)):
-    """Monthly income/expense/profit by property.
+    """Monthly revenue, expense and profitability by property.
 
-    billed_revenue: all non-cancelled invoices for the billing month.
-    paid_revenue: invoices marked paid.
-    operating_profit: billed_revenue - recorded property expenses.
-    cash_profit: paid_revenue - recorded property expenses.
+    Revenue is based on the current month's non-cancelled invoice line items and
+    deliberately excludes debt carried from an earlier month. The three core
+    operating margins are separated as requested:
+      - room rent revenue - property rent expense
+      - electricity revenue - total electricity expense
+      - water revenue - total water expense
+    All remaining invoice charges/expenses are grouped under "other" so the
+    detailed breakdown still reconciles with total operating profit.
     """
-    props = await db.properties.find({}, {"_id": 0}).sort("name", 1).to_list(500)
-    rooms = await db.rooms.find({}, {"_id": 0, "id": 1, "property_id": 1}).to_list(5000)
-    room_to_property = {r["id"]: r.get("property_id") for r in rooms}
-
-    invoices = await db.invoices.find(
+    props_task = db.properties.find(
+        {}, {"_id": 0, "id": 1, "name": 1, "address": 1}
+    ).sort("name", 1).to_list(1000)
+    invoices_task = db.invoices.find(
         {"billing_month": billing_month, "status": {"$ne": "cancelled"}},
-        {"_id": 0, "room_id": 1, "total_amount": 1, "current_charges_amount": 1, "previous_debt_amount": 1, "amount_paid": 1, "outstanding_amount": 1, "status": 1},
-    ).to_list(10000)
-    expenses = await db.property_expenses.find(
-        {"billing_month": billing_month}, {"_id": 0}
-    ).to_list(10000)
+        {
+            "_id": 0, "property_id": 1, "room_id": 1,
+            "room_rent": 1, "electricity_amount": 1, "water_amount": 1,
+            "service_amount": 1, "extra_amount": 1, "discount_amount": 1,
+            "total_amount": 1, "current_charges_amount": 1, "previous_debt_amount": 1,
+            "amount_paid": 1, "outstanding_amount": 1, "status": 1,
+        },
+    ).to_list(20000)
+    expenses_task = db.property_expenses.find(
+        {"billing_month": billing_month}, {"_id": 0, "property_id": 1, "category": 1, "amount": 1}
+    ).to_list(20000)
+    props, invoices, expenses = await asyncio.gather(props_task, invoices_task, expenses_task)
+
+    # Fallback map only for a legacy invoice that somehow missed property_id.
+    missing_room_ids = list({inv.get("room_id") for inv in invoices if not inv.get("property_id") and inv.get("room_id")})
+    legacy_room_map = {}
+    if missing_room_ids:
+        legacy_rooms = await db.rooms.find(
+            {"id": {"$in": missing_room_ids}}, {"_id": 0, "id": 1, "property_id": 1}
+        ).to_list(len(missing_room_ids))
+        legacy_room_map = {r.get("id"): r.get("property_id") for r in legacy_rooms}
 
     invoice_stats = {}
     for inv in invoices:
-        pid = room_to_property.get(inv.get("room_id"))
+        pid = inv.get("property_id") or legacy_room_map.get(inv.get("room_id"))
         if not pid:
             continue
-        stat = invoice_stats.setdefault(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
+        stat = invoice_stats.setdefault(pid, {
+            "billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0,
+            "rent_revenue": 0.0, "electricity_revenue": 0.0, "water_revenue": 0.0,
+            "other_revenue": 0.0,
+        })
         total = float(inv.get("total_amount") or 0)
         previous_debt = float(inv.get("previous_debt_amount") or 0)
-        current_charges = float(inv.get("current_charges_amount") if inv.get("current_charges_amount") is not None else max(0.0, total - previous_debt))
-        paid_amount = _invoice_amount_paid(inv)
+        current_charges = float(
+            inv.get("current_charges_amount")
+            if inv.get("current_charges_amount") is not None
+            else max(0.0, total - previous_debt)
+        )
+        rent_revenue = float(inv.get("room_rent") or 0)
+        electricity_revenue = float(inv.get("electricity_amount") or 0)
+        water_revenue = float(inv.get("water_amount") or 0)
+        # Service fees, extras, promotions and discounts remain in the balancing bucket.
+        other_revenue = current_charges - rent_revenue - electricity_revenue - water_revenue
+
         stat["billed"] += current_charges
-        stat["paid"] += paid_amount
+        stat["paid"] += _invoice_amount_paid(inv)
         stat["invoice_count"] += 1
+        stat["rent_revenue"] += rent_revenue
+        stat["electricity_revenue"] += electricity_revenue
+        stat["water_revenue"] += water_revenue
+        stat["other_revenue"] += other_revenue
         if _invoice_outstanding(inv) <= 0.01 and inv.get("status") != "draft":
             stat["paid_count"] += 1
 
     expense_stats = {}
     for exp in expenses:
         pid = exp.get("property_id")
+        if not pid:
+            continue
         stat = expense_stats.setdefault(pid, {"total": 0.0, "count": 0, "by_category": {}})
         amount = float(exp.get("amount") or 0)
+        category = exp.get("category") or "other"
         stat["total"] += amount
         stat["count"] += 1
-        category = exp.get("category") or "other"
         stat["by_category"][category] = stat["by_category"].get(category, 0.0) + amount
 
     rows = []
     for prop in props:
         pid = prop["id"]
-        inv = invoice_stats.get(pid, {"billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0})
+        inv = invoice_stats.get(pid, {
+            "billed": 0.0, "paid": 0.0, "invoice_count": 0, "paid_count": 0,
+            "rent_revenue": 0.0, "electricity_revenue": 0.0, "water_revenue": 0.0,
+            "other_revenue": 0.0,
+        })
         exp = expense_stats.get(pid, {"total": 0.0, "count": 0, "by_category": {}})
+        by_cat = exp["by_category"]
+        rent_cost = float(by_cat.get("rent", 0.0))
+        electricity_cost = float(by_cat.get("electricity", 0.0))
+        water_cost = float(by_cat.get("water", 0.0))
+        core_cost = rent_cost + electricity_cost + water_cost
+        other_cost = exp["total"] - core_cost
+
+        breakdown = {
+            "rent": {
+                "revenue": inv["rent_revenue"],
+                "cost": rent_cost,
+                "profit": inv["rent_revenue"] - rent_cost,
+            },
+            "electricity": {
+                "revenue": inv["electricity_revenue"],
+                "cost": electricity_cost,
+                "profit": inv["electricity_revenue"] - electricity_cost,
+            },
+            "water": {
+                "revenue": inv["water_revenue"],
+                "cost": water_cost,
+                "profit": inv["water_revenue"] - water_cost,
+            },
+            "other": {
+                "revenue": inv["other_revenue"],
+                "cost": other_cost,
+                "profit": inv["other_revenue"] - other_cost,
+            },
+        }
         billed = inv["billed"]
         paid = inv["paid"]
         total_expense = exp["total"]
@@ -1219,11 +1357,23 @@ async def monthly_property_finance(billing_month: str, user: dict = Depends(get_
             "paid_invoice_count": inv["paid_count"],
             "total_expense": total_expense,
             "expense_count": exp["count"],
-            "expense_by_category": exp["by_category"],
+            "expense_by_category": by_cat,
+            "breakdown": breakdown,
             "operating_profit": billed - total_expense,
             "cash_profit": paid - total_expense,
         })
 
+    def sum_breakdown(key: str, field: str) -> float:
+        return sum(float(r["breakdown"][key][field]) for r in rows)
+
+    totals_breakdown = {
+        key: {
+            "revenue": sum_breakdown(key, "revenue"),
+            "cost": sum_breakdown(key, "cost"),
+            "profit": sum_breakdown(key, "profit"),
+        }
+        for key in ("rent", "electricity", "water", "other")
+    }
     totals = {
         "billed_revenue": sum(r["billed_revenue"] for r in rows),
         "paid_revenue": sum(r["paid_revenue"] for r in rows),
@@ -1231,6 +1381,7 @@ async def monthly_property_finance(billing_month: str, user: dict = Depends(get_
         "total_expense": sum(r["total_expense"] for r in rows),
         "operating_profit": sum(r["operating_profit"] for r in rows),
         "cash_profit": sum(r["cash_profit"] for r in rows),
+        "breakdown": totals_breakdown,
     }
     return {"billing_month": billing_month, "properties": rows, "totals": totals}
 
@@ -1975,7 +2126,8 @@ async def seed_invoices(occupied_rooms, tenants, contracts, meters, months):
             status = "paid" if m != "2026-02" else "issued"
             invoices.append({
                 "id": new_id(), "created_at": now_iso(),
-                "room_id": r["id"], "contract_id": next((c["id"] for c in contracts if c["room_id"] == r["id"]), None),
+                "room_id": r["id"], "property_id": r.get("property_id"),
+                "contract_id": next((c["id"] for c in contracts if c["room_id"] == r["id"]), None),
                 "billing_month": m, "room_rent": rent,
                 "electricity_amount": e, "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
                 "water_amount": w, "tenants_count": tenants_cnt,
@@ -2035,6 +2187,34 @@ async def backfill_room_invoice_days():
         await db.contracts.bulk_write(ops, ordered=False)
 
 
+async def backfill_invoice_property_ids():
+    """Denormalise property_id onto legacy invoices for fast filtering/reporting."""
+    legacy = await db.invoices.find(
+        {"$or": [{"property_id": {"$exists": False}}, {"property_id": None}]},
+        {"_id": 0, "id": 1, "room_id": 1},
+    ).to_list(20000)
+    if not legacy:
+        return
+    room_ids = list({x.get("room_id") for x in legacy if x.get("room_id")})
+    if not room_ids:
+        return
+    rooms = await db.rooms.find(
+        {"id": {"$in": room_ids}}, {"_id": 0, "id": 1, "property_id": 1}
+    ).to_list(len(room_ids))
+    property_by_room = {r.get("id"): r.get("property_id") for r in rooms}
+    ops = [
+        UpdateOne(
+            {"id": inv["id"]},
+            {"$set": {"property_id": property_by_room.get(inv.get("room_id"))}},
+        )
+        for inv in legacy
+        if inv.get("id") and property_by_room.get(inv.get("room_id"))
+    ]
+    if ops:
+        await db.invoices.bulk_write(ops, ordered=False)
+        logger.info("Backfilled property_id for %s invoices.", len(ops))
+
+
 async def seed_data():
     await seed_users()
     await migrate_schema_if_needed()
@@ -2059,15 +2239,18 @@ async def seed_data():
     logger.info("Seed v2 completed.")
 
 async def ensure_query_indexes():
-    """Indexes used by dashboard, billing schedules and receivables."""
+    """Indexes used by dashboard, invoice pagination, finance and receivables."""
     await asyncio.gather(
         db.rooms.create_index([("id", 1)]),
         db.rooms.create_index([("property_id", 1), ("status", 1)]),
         db.properties.create_index([("id", 1)]),
         db.contracts.create_index([("room_id", 1), ("status", 1), ("start_date", -1), ("end_date", 1)]),
         db.invoices.create_index([("room_id", 1), ("billing_month", 1), ("status", 1)]),
+        db.invoices.create_index([("property_id", 1), ("billing_month", -1), ("status", 1), ("created_at", -1)]),
+        db.invoices.create_index([("billing_month", -1), ("status", 1), ("created_at", -1)]),
         db.invoices.create_index([("status", 1), ("due_date", 1)]),
         db.invoices.create_index([("id", 1)]),
+        db.property_expenses.create_index([("property_id", 1), ("billing_month", -1), ("category", 1)]),
         db.tenants.create_index([("id", 1)]),
     )
 
@@ -2079,6 +2262,7 @@ async def startup():
     await ensure_query_indexes()
     await seed_data()
     await backfill_room_invoice_days()
+    await backfill_invoice_property_ids()
     await _backfill_invoice_payment_fields()
 
 @app.on_event("shutdown")
