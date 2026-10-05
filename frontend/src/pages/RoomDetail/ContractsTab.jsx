@@ -53,7 +53,15 @@ export function ContractsTab({
           </DialogContent>
         </Dialog>
       </div>
-      {activeContract && <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2.5">Phòng đang có hợp đồng còn hiệu lực — thanh lý trước khi tạo HĐ mới.</div>}
+      {activeContract ? (
+        <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+          Phòng đang có hợp đồng còn hiệu lực — thanh lý hoặc chờ hết hạn trước khi tạo hợp đồng chồng thời gian.
+        </div>
+      ) : contracts.some((c) => c.display_status === "expired") ? (
+        <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+          Hợp đồng cũ đã hết hạn và được giữ lại làm lịch sử. Bạn có thể tạo hợp đồng mới cho phòng này.
+        </div>
+      ) : null}
       <div className="grid gap-4">
         {contracts.map((c) => (
           <div key={c.id} className="bg-white rounded-2xl border border-slate-200 p-5">
