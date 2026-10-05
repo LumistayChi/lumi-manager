@@ -66,7 +66,20 @@ export default function Dashboard() {
     setAlertsError("");
     try {
       const { data } = await api.get("/alerts");
-      setAlerts((prev) => ({ ...prev, ...data }));
+      // Replace the snapshot instead of merging with the previous one. This avoids
+      // keeping stale issue alerts after a contract expires or is liquidated.
+      setAlerts({
+        expiring_contracts: data.expiring_contracts || [],
+        invoice_issue_due_today: data.invoice_issue_due_today || [],
+        invoice_issue_overdue: data.invoice_issue_overdue || [],
+        payment_due_today: data.payment_due_today || [],
+        payment_overdue: data.payment_overdue || [],
+        overdue_invoices: data.overdue_invoices || [],
+        as_of_date: data.as_of_date,
+        timezone: data.timezone,
+        issue_overdue_retention_days: data.issue_overdue_retention_days,
+        invoice_issue_contract_policy: data.invoice_issue_contract_policy,
+      });
       setAlertsUpdatedAt(new Date());
     } catch (err) {
       setAlertsError(err?.response?.data?.detail || "Không tải được cảnh báo. Vui lòng thử lại.");
@@ -90,8 +103,13 @@ export default function Dashboard() {
   if (!s) return <div className="text-slate-500">Đang tải...</div>;
 
   const chart = (s.monthly || []).map((m) => ({ month: m.month, "Tổng": m.total, "Đã thu": m.paid }));
-  const issueDueToday = alerts.invoice_issue_due_today || [];
-  const issueOverdue = alerts.invoice_issue_overdue || [];
+  const asOfDate = alerts.as_of_date || new Date().toISOString().slice(0, 10);
+  const isLiveIssueAlert = (item) =>
+    (!item.contract_status || item.contract_status === "active") &&
+    (!item.contract_start_date || item.contract_start_date <= asOfDate) &&
+    (!item.contract_end_date || item.contract_end_date >= asOfDate);
+  const issueDueToday = (alerts.invoice_issue_due_today || []).filter(isLiveIssueAlert);
+  const issueOverdue = (alerts.invoice_issue_overdue || []).filter(isLiveIssueAlert);
   const paymentDueToday = alerts.payment_due_today || [];
   const paymentOverdue = alerts.payment_overdue || alerts.overdue_invoices || [];
   const invoiceAlertCount = issueDueToday.length + issueOverdue.length + paymentDueToday.length + paymentOverdue.length;
@@ -112,7 +130,7 @@ export default function Dashboard() {
               Theo lịch riêng của từng phòng · ngày hệ thống {alerts.as_of_date || "—"} {alerts.timezone ? `(${alerts.timezone})` : ""}
             </p>
             <p className="text-[11px] text-slate-400 mt-1">
-              Cảnh báo quá hạn xuất hóa đơn chỉ được giữ tối đa 30 ngày.
+              Chỉ cảnh báo xuất HĐ cho hợp đồng còn hiệu lực hôm nay · quá hạn xuất HĐ được giữ tối đa 30 ngày.
               {alertsUpdatedAt ? ` · Cập nhật lúc ${alertsUpdatedAt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })}` : ""}
             </p>
           </div>
