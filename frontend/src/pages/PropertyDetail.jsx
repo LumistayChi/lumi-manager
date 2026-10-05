@@ -40,16 +40,18 @@ export default function PropertyDetail() {
   const [ovEditing, setOvEditing] = useState(false);
 
   const load = useCallback(async () => {
-    const [p, r, o] = await Promise.all([
-      api.get("/properties"),
+    const [p, r] = await Promise.all([
+      api.get(`/properties/${pid}`),
       api.get(`/properties/${pid}/rooms`),
-      api.get(`/properties/${pid}/payment-overrides`),
     ]);
-    setProp(p.data.find((x) => x.id === pid));
+    setProp(p.data);
     setRooms(r.data);
-    setOverrides(o.data);
   }, [pid]);
-  useEffect(() => { load(); }, [load]);
+  const loadOverrides = useCallback(async () => {
+    const { data } = await api.get(`/properties/${pid}/payment-overrides`);
+    setOverrides(data);
+  }, [pid]);
+  useEffect(() => { load(); loadOverrides(); }, [load, loadOverrides]);
 
   const submit = async () => {
     try {
@@ -74,30 +76,34 @@ export default function PropertyDetail() {
   };
 
   const openAddOverride = () => { setOvForm({ ...emptyOverride }); setOvEditing(false); setOvOpen(true); };
-  const openEditOverride = (ov) => { setOvForm({ ...ov }); setOvEditing(true); setOvOpen(true); };
+  const openEditOverride = async (ov) => {
+    try {
+      const { data } = await api.get(`/properties/${pid}/payment-overrides/${ov.billing_month}`);
+      setOvForm({ ...data }); setOvEditing(true); setOvOpen(true);
+    } catch (e) { toast.error(e.response?.data?.detail || "Không tải được cấu hình tháng"); }
+  };
   const copyFromLatest = () => {
     if (overrides.length === 0) {
       toast.error("Chưa có cấu hình tháng trước để sao chép");
       return;
     }
     const latest = overrides[0];
-    setOvForm({
-      ...latest,
-      billing_month: ovForm.billing_month,
-    });
-    toast.success(`Đã sao chép từ tháng ${latest.billing_month}`);
+    api.get(`/properties/${pid}/payment-overrides/${latest.billing_month}`).then(({ data }) => {
+      setOvForm({ ...data, billing_month: ovForm.billing_month });
+      toast.success(`Đã sao chép từ tháng ${latest.billing_month}`);
+    }).catch((e) => toast.error(e.response?.data?.detail || "Không tải được cấu hình tháng trước"));
   };
   const submitOverride = async () => {
     try {
       await api.post(`/properties/${pid}/payment-overrides`, ovForm);
       toast.success("Đã lưu thông tin thanh toán cho tháng " + ovForm.billing_month);
-      setOvOpen(false); load();
+      setOvOpen(false); loadOverrides();
     } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
   };
   const removeOverride = async (ov) => {
     if (!window.confirm(`Xoá cấu hình tháng ${ov.billing_month}?`)) return;
     await api.delete(`/properties/${pid}/payment-overrides/${ov.billing_month}`);
-    toast.success("Đã xoá"); load();
+    toast.success("Đã xoá"); loadOverrides();
   };
   const uploadQr = (e, target) => {
     const f = e.target.files?.[0]; if (!f) return;

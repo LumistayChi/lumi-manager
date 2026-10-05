@@ -22,9 +22,10 @@ export default function Properties() {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState(empty);
   const [editId, setEditId] = useState(null);
+  const [loading, setLoading] = useState(true);
   const isOwner = user?.role === "owner";
 
-  const load = useCallback(() => api.get("/properties").then(({ data }) => setList(data)), []);
+  const load = useCallback(async () => { setLoading(true); try { const { data } = await api.get("/properties"); setList(data); } finally { setLoading(false); } }, []);
   useEffect(() => { load(); }, [load]);
 
   const submit = async () => {
@@ -38,7 +39,12 @@ export default function Properties() {
     if (!window.confirm(`Ngưng hoạt động "${p.name}"?`)) return;
     await api.delete(`/properties/${p.id}`); toast.success("Đã cập nhật trạng thái"); load();
   };
-  const openEdit = (p) => { setForm(p); setEditId(p.id); setOpen(true); };
+  const openEdit = async (p) => {
+    try {
+      const { data } = await api.get(`/properties/${p.id}`);
+      setForm(data); setEditId(p.id); setOpen(true);
+    } catch (e) { toast.error(e.response?.data?.detail || "Không tải được thông tin căn hộ"); }
+  };
 
   return (
     <div className="space-y-6" data-testid="properties-page">
@@ -132,7 +138,8 @@ export default function Properties() {
             {p.status === "inactive" && <div className="mt-3 text-center text-[11px] font-semibold text-slate-500 uppercase tracking-wider">● Ngưng hoạt động</div>}
           </div>
         ))}
-        {list.length === 0 && <div className="col-span-full text-center py-16 text-slate-400">Chưa có căn hộ nào. Bấm "Thêm căn hộ" để bắt đầu.</div>}
+        {loading && <div className="col-span-full text-center py-16 text-slate-400">Đang tải danh sách căn hộ...</div>}
+        {!loading && list.length === 0 && <div className="col-span-full text-center py-16 text-slate-400">Chưa có căn hộ nào. Bấm "Thêm căn hộ" để bắt đầu.</div>}
       </div>
     </div>
   );

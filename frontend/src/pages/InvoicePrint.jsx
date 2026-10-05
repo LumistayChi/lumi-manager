@@ -15,14 +15,14 @@ export default function InvoicePrint() {
   useEffect(() => {
     (async () => {
       const inv = (await api.get(`/invoices/${iid}`)).data;
-      const [rooms, tenants, meters, paymentInfo] = await Promise.all([
-        api.get("/rooms"),
-        api.get("/tenants"),
+      const [roomRes, tenantsRes, meters, paymentInfo] = await Promise.all([
+        api.get(`/rooms/${inv.room_id}`),
+        api.get(`/rooms/${inv.room_id}/tenants`),
         api.get(`/rooms/${inv.room_id}/meter-readings`),
         api.get(`/invoices/${iid}/payment-info`),
       ]);
-      const room = rooms.data.find((r) => r.id === inv.room_id);
-      const stayingTenants = tenants.data.filter((t) => t.room_id === inv.room_id && t.status === "staying");
+      const room = roomRes.data;
+      const stayingTenants = tenantsRes.data.filter((t) => t.status === "staying");
       const meter = meters.data.find((m) => m.billing_month === inv.billing_month);
       setData({ inv, room, pay: paymentInfo.data, stayingTenants, meter });
     })();

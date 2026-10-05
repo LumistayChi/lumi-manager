@@ -1,124 +1,39 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
-import { Bell } from "lucide-react";
+import { Bell, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "../components/ui/dialog";
 import { ContractFormDialog } from "./Contracts/ContractFormDialog";
 import { ContractCard } from "./Contracts/ContractCard";
+import { ContractExtraFeesEditor } from "./Contracts/ContractExtraFeesEditor";
+import { ContractFeesDialog } from "./Contracts/ContractFeesDialog";
 
-const empty = {
-  room_id: "", contract_code: "", tenant_ids: [],
-  start_date: new Date().toISOString().slice(0, 10),
-  end_date: "", deposit_amount: 0, rent_price: 0, note: "",
-};
-
-export default function Contracts() {
-  const [list, setList] = useState([]);
-  const [rooms, setRooms] = useState([]);
-  const [tenants, setTenants] = useState([]);
-  const [open, setOpen] = useState(false);
-  const [form, setForm] = useState(empty);
-  const [renewOpen, setRenewOpen] = useState(null);
-  const [renewForm, setRenewForm] = useState({ new_end_date: "", new_rent_price: 0 });
-
-  const load = useCallback(async () => {
-    const [c, r, t] = await Promise.all([api.get("/contracts"), api.get("/rooms"), api.get("/tenants")]);
-    setList(c.data); setRooms(r.data); setTenants(t.data);
-  }, []);
-  useEffect(() => { load(); }, [load]);
-
-  const roomMap = useMemo(() => Object.fromEntries(rooms.map((r) => [r.id, r])), [rooms]);
-  const tenantMap = useMemo(() => Object.fromEntries(tenants.map((t) => [t.id, t])), [tenants]);
-  const availRooms = useMemo(() => {
-    const blockedRoomIds = new Set(
-      list
-        .filter((c) => c.display_status === "active" || c.display_status === "expiring_soon")
-        .map((c) => c.room_id)
-    );
-    // A room may still be marked occupied because the tenant remains in place
-    // after the old contract expires. That must not prevent a replacement contract.
-    return rooms.filter((r) => r.status !== "inactive" && !blockedRoomIds.has(r.id));
-  }, [rooms, list]);
-
-  const onRoomChange = (rid) => {
-    const r = roomMap[rid];
-    setForm({ ...form, room_id: rid, rent_price: r?.rent_price || 0, deposit_amount: r?.rent_price || 0 });
-  };
-
-  const submit = async () => {
-    try {
-      if (!form.room_id || !form.end_date) return toast.error("Chọn phòng và ngày kết thúc");
-      await api.post("/contracts", form);
-      toast.success("Đã tạo hợp đồng");
-      setOpen(false); setForm(empty); load();
-    } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
-  };
-  const terminate = async (c) => {
-    if (!window.confirm("Kết thúc hợp đồng này? Phòng sẽ chuyển sang trạng thái Trống.")) return;
-    await api.post(`/contracts/${c.id}/terminate`); toast.success("Đã thanh lý"); load();
-  };
-  const openRenew = (c) => { setRenewOpen(c); setRenewForm({ new_end_date: "", new_rent_price: c.rent_price }); };
-  const doRenew = async () => {
-    if (!renewForm.new_end_date) return toast.error("Chọn ngày hết hạn mới");
-    await api.post(`/contracts/${renewOpen.id}/renew`, renewForm);
-    toast.success("Đã gia hạn"); setRenewOpen(null); load();
-  };
-  const checkExpiring = async () => {
-    const { data } = await api.post("/contracts/check-expiring");
-    toast.success(`Đã tạo ${data.created} cảnh báo`);
-    load();
-  };
-
-  const toggleTenant = (tid) => {
-    setForm((f) => ({ ...f, tenant_ids: f.tenant_ids.includes(tid) ? f.tenant_ids.filter((x) => x !== tid) : [...f.tenant_ids, tid] }));
-  };
-
-  return (
-    <div className="space-y-6" data-testid="contracts-page">
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">Hợp đồng thuê</h1>
-          <p className="text-sm text-slate-500 mt-1">Tạo hợp đồng cho phòng, gán nhiều khách thuê, theo dõi hạn và cảnh báo tự động.</p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={checkExpiring} data-testid="check-expiring-btn"><Bell className="h-4 w-4 mr-2" />Kiểm tra hết hạn</Button>
-          <ContractFormDialog
-            open={open} setOpen={setOpen}
-            availRooms={availRooms} tenants={tenants}
-            form={form} setForm={setForm}
-            onRoomChange={onRoomChange} toggleTenant={toggleTenant}
-            submit={submit}
-          />
-        </div>
-      </div>
-
-      <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {list.map((c) => (
-          <ContractCard
-            key={c.id}
-            c={c}
-            room={roomMap[c.room_id]}
-            tenantMap={tenantMap}
-            openRenew={openRenew}
-            terminate={terminate}
-          />
-        ))}
-        {list.length === 0 && <div className="col-span-full text-center py-16 text-slate-400">Chưa có hợp đồng nào</div>}
-      </div>
-
-      <Dialog open={!!renewOpen} onOpenChange={(o) => !o && setRenewOpen(null)}>
-        <DialogContent className="bg-white max-w-md">
-          <DialogHeader><DialogTitle>Gia hạn hợp đồng</DialogTitle></DialogHeader>
-          <div className="space-y-3">
-            <div><Label>Ngày hết hạn mới</Label><Input type="date" value={renewForm.new_end_date} onChange={(e) => setRenewForm({ ...renewForm, new_end_date: e.target.value })} /></div>
-            <div><Label>Giá thuê mới (₫)</Label><Input type="number" value={renewForm.new_rent_price} onChange={(e) => setRenewForm({ ...renewForm, new_rent_price: +e.target.value })} /></div>
-          </div>
-          <DialogFooter><Button onClick={doRenew} className="bg-blue-600 hover:bg-blue-700">Lưu gia hạn</Button></DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </div>
-  );
+const fresh = () => ({ room_id:"",contract_code:"",tenant_ids:[],start_date:new Date().toISOString().slice(0,10),end_date:"",deposit_amount:0,rent_price:0,invoice_issue_day:1,extra_fees:[],note:"" });
+export default function Contracts(){
+ const [list,setList]=useState([]),[rooms,setRooms]=useState([]),[tenants,setTenants]=useState([]),[props,setProps]=useState([]); const [open,setOpen]=useState(false),[form,setForm]=useState(fresh());
+ const [renewOpen,setRenewOpen]=useState(null),[renewForm,setRenewForm]=useState({new_end_date:"",new_rent_price:0,new_invoice_issue_day:1,new_extra_fees:[]}); const [feesContract,setFeesContract]=useState(null);
+ const [filterProperty,setFilterProperty]=useState("all"),[filterStatus,setFilterStatus]=useState("all"),[page,setPage]=useState(1),[pageSize,setPageSize]=useState(30),[total,setTotal]=useState(0),[totalPages,setTotalPages]=useState(1),[loading,setLoading]=useState(true);
+ const loadMeta=useCallback(async()=>{const {data}=await api.get("/contracts/meta"); const pm=Object.fromEntries((data.properties||[]).map(p=>[p.id,p.name])); setProps(data.properties||[]); setRooms((data.rooms||[]).map(r=>({...r,property_name:pm[r.property_id]}))); setTenants(data.tenants||[]);},[]);
+ const load=useCallback(async()=>{setLoading(true);try{const {data}=await api.get("/contracts",{params:{paginated:true,property_id:filterProperty,status:filterStatus,page,page_size:pageSize}});setList(data.items||[]);setTotal(data.total||0);setTotalPages(data.total_pages||1);if((data.total_pages||1)<page)setPage(Math.max(1,data.total_pages||1));}catch(e){toast.error(e.response?.data?.detail||"Không tải được hợp đồng");}finally{setLoading(false);}},[filterProperty,filterStatus,page,pageSize]);
+ useEffect(()=>{loadMeta();},[loadMeta]); useEffect(()=>{load();},[load]);
+ const availRooms=useMemo(()=>rooms.filter(r=>!r.has_effective_contract),[rooms]); const roomMap=useMemo(()=>Object.fromEntries(rooms.map(r=>[r.id,r])),[rooms]);
+ const onRoomChange=(rid)=>{const r=roomMap[rid];setForm(f=>({...f,room_id:rid,rent_price:r?.rent_price||0,deposit_amount:r?.rent_price||0,invoice_issue_day:r?.invoice_issue_day||1,tenant_ids:tenants.filter(t=>t.room_id===rid).map(t=>t.id)}));};
+ const toggleTenant=(tid)=>setForm(f=>({...f,tenant_ids:f.tenant_ids.includes(tid)?f.tenant_ids.filter(x=>x!==tid):[...f.tenant_ids,tid]}));
+ const refreshAll=async()=>Promise.all([load(),loadMeta()]);
+ const submit=async()=>{try{if(!form.room_id||!form.end_date)return toast.error("Chọn phòng và ngày kết thúc");await api.post("/contracts",form);toast.success("Đã tạo hợp đồng");setOpen(false);setForm(fresh());setPage(1);await refreshAll();}catch(e){toast.error(e.response?.data?.detail||"Lỗi");}};
+ const terminate=async(c)=>{if(!window.confirm("Kết thúc hợp đồng này?"))return;await api.post(`/contracts/${c.id}/terminate`);toast.success("Đã thanh lý");await refreshAll();};
+ const openRenew=(c)=>{setRenewOpen(c);setRenewForm({new_end_date:"",new_rent_price:c.rent_price,new_invoice_issue_day:c.invoice_issue_day||1,new_extra_fees:(c.extra_fees||[]).map(x=>({...x}))});};
+ const doRenew=async()=>{try{if(!renewForm.new_end_date)return toast.error("Chọn ngày hết hạn mới");await api.post(`/contracts/${renewOpen.id}/renew`,renewForm);toast.success("Đã gia hạn");setRenewOpen(null);await refreshAll();}catch(e){toast.error(e.response?.data?.detail||"Lỗi");}};
+ const checkExpiring=async()=>{const {data}=await api.post("/contracts/check-expiring");toast.success(`Đã tạo ${data.created} cảnh báo`);};
+ return <div className="space-y-6" data-testid="contracts-page">
+  <div className="flex items-center justify-between flex-wrap gap-3"><div><h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">Hợp đồng thuê</h1><p className="text-sm text-slate-500 mt-1">Danh sách được lọc và phân trang tại server để tải nhanh hơn.</p></div><div className="flex gap-2"><Button variant="outline" onClick={()=>refreshAll()} disabled={loading}><RefreshCw className={`h-4 w-4 mr-2 ${loading?"animate-spin":""}`}/>Làm mới</Button><Button variant="outline" onClick={checkExpiring}><Bell className="h-4 w-4 mr-2"/>Kiểm tra hết hạn</Button><ContractFormDialog open={open} setOpen={setOpen} availRooms={availRooms} tenants={tenants} form={form} setForm={setForm} onRoomChange={onRoomChange} toggleTenant={toggleTenant} submit={submit}/></div></div>
+  <div className="rounded-xl border border-slate-200 bg-white p-3 flex flex-wrap gap-3"><select className="h-9 rounded-md border border-slate-200 px-3 text-sm" value={filterProperty} onChange={e=>{setFilterProperty(e.target.value);setPage(1);}}><option value="all">Tất cả căn hộ</option>{props.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><select className="h-9 rounded-md border border-slate-200 px-3 text-sm" value={filterStatus} onChange={e=>{setFilterStatus(e.target.value);setPage(1);}}><option value="all">Mọi trạng thái</option><option value="active">Còn hiệu lực</option><option value="expiring_soon">Sắp hết hạn</option><option value="expired">Đã hết hạn</option><option value="terminated">Đã thanh lý</option></select><span className="ml-auto text-xs text-slate-500 self-center">{loading?"Đang tải...":`${total} hợp đồng`}</span></div>
+  <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-5">{list.map(c=><ContractCard key={c.id} c={c} openRenew={openRenew} terminate={terminate} openFees={setFeesContract}/>) }{!loading&&list.length===0&&<div className="col-span-full text-center py-16 text-slate-400">Không có hợp đồng phù hợp</div>}</div>
+  <div className="flex justify-end items-center gap-2"><select className="h-9 rounded-md border border-slate-200 px-2 text-sm" value={pageSize} onChange={e=>{setPageSize(+e.target.value);setPage(1);}}><option value={15}>15 / trang</option><option value={30}>30 / trang</option><option value={60}>60 / trang</option></select><Button variant="outline" size="sm" disabled={page<=1||loading} onClick={()=>setPage(p=>p-1)}><ChevronLeft className="h-4 w-4"/></Button><span className="text-xs font-semibold text-slate-600 min-w-[90px] text-center">Trang {page}/{totalPages}</span><Button variant="outline" size="sm" disabled={page>=totalPages||loading} onClick={()=>setPage(p=>p+1)}><ChevronRight className="h-4 w-4"/></Button></div>
+  <Dialog open={!!renewOpen} onOpenChange={o=>!o&&setRenewOpen(null)}><DialogContent className="bg-white max-w-2xl max-h-[90vh] overflow-y-auto"><DialogHeader><DialogTitle>Gia hạn hợp đồng</DialogTitle></DialogHeader><div className="space-y-3"><div className="grid sm:grid-cols-2 gap-3"><div><Label>Ngày hết hạn mới</Label><Input type="date" value={renewForm.new_end_date} onChange={e=>setRenewForm({...renewForm,new_end_date:e.target.value})}/></div><div><Label>Giá thuê mới (₫)</Label><Input type="number" value={renewForm.new_rent_price} onChange={e=>setRenewForm({...renewForm,new_rent_price:+e.target.value})}/></div><div><Label>Ngày xuất HĐ / tháng</Label><Input type="number" min={1} max={31} value={renewForm.new_invoice_issue_day} onChange={e=>setRenewForm({...renewForm,new_invoice_issue_day:Math.min(31,Math.max(1,+e.target.value||1))})}/></div></div><ContractExtraFeesEditor fees={renewForm.new_extra_fees||[]} setFees={new_extra_fees=>setRenewForm({...renewForm,new_extra_fees})} contractStart={renewOpen?.start_date} contractEnd={renewForm.new_end_date||renewOpen?.end_date}/></div><DialogFooter><Button onClick={doRenew} className="bg-blue-600 hover:bg-blue-700">Lưu gia hạn</Button></DialogFooter></DialogContent></Dialog>
+  <ContractFeesDialog contract={feesContract} setContract={setFeesContract} onUpdated={load}/>
+ </div>;
 }
