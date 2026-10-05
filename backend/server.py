@@ -1901,17 +1901,68 @@ def _month_diff(m1: str, m2: str) -> int:
         return 0
 
 
-def _contract_for_month_loaded(contracts_by_room: dict, room_id: str, billing_month: str) -> Optional[dict]:
-    """Resolve an *active* room contract for a billing month from loaded data.
+TERMINAL_CONTRACT_STATUSES = {
+    "terminated", "cancelled", "canceled", "liquidated", "expired", "ended", "closed"
+}
 
-    Invoice-issue reminders are operational reminders for the current tenancy.
-    Historical contracts (expired, terminated/cancelled) must never keep creating
-    missing-invoice alerts after the tenancy has ended. Payment/debt alerts are
-    handled separately from issued invoices and therefore remain visible.
+
+def _contract_is_live_today(contract: Optional[dict], business_date: Optional[date] = None) -> bool:
+    """Return True only when a contract is genuinely effective on the business date.
+
+    This is intentionally stricter than trusting the persisted ``status`` field.
+    Older records can remain ``active`` even after their end date, and some legacy
+    liquidation/cancellation flows may leave a termination timestamp behind.  Such
+    records are history and must never create missing-invoice reminders.
+    """
+    if not contract:
+        return False
+    business_date = business_date or today()
+    status = str(contract.get("status") or "active").strip().lower()
+    if status != "active" or status in TERMINAL_CONTRACT_STATUSES:
+        return False
+    try:
+        start = datetime.strptime(str(contract.get("start_date") or ""), "%Y-%m-%d").date()
+        end = datetime.strptime(str(contract.get("end_date") or ""), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return False
+    if not (start <= business_date <= end):
+        return False
+
+    # Defensive support for legacy records where a terminal timestamp exists but
+    # status was not updated correctly.
+    for field in ("terminated_at", "cancelled_at", "canceled_at", "liquidated_at", "ended_at"):
+        raw = contract.get(field)
+        if not raw:
+            continue
+        try:
+            terminal_day = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).date()
+        except (TypeError, ValueError):
+            try:
+                terminal_day = datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                continue
+        if terminal_day <= business_date:
+            return False
+    return True
+
+
+def _contract_for_month_loaded(
+    contracts_by_room: dict,
+    room_id: str,
+    billing_month: str,
+    business_date: Optional[date] = None,
+) -> Optional[dict]:
+    """Resolve a contract for invoice-issue alerts.
+
+    Missing-invoice alerts are only operational for the tenancy that is live
+    *today*.  An expired/liquidated/cancelled contract must not keep warning about
+    an old or current billing month.  Payment/debt alerts are handled separately
+    from already-issued invoices and remain visible until settled.
     """
     first, last = _month_bounds(billing_month)
+    business_date = business_date or today()
     for contract in contracts_by_room.get(room_id, []):
-        if contract.get("status", "active") != "active":
+        if not _contract_is_live_today(contract, business_date):
             continue
         start = contract.get("start_date") or "9999-12-31"
         end = contract.get("end_date") or "0000-01-01"
@@ -1976,6 +2027,8 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                 "_id": 0, "id": 1, "contract_code": 1, "room_id": 1,
                 "tenant_ids": 1, "start_date": 1, "end_date": 1,
                 "status": 1, "invoice_issue_day": 1, "created_at": 1,
+                "terminated_at": 1, "cancelled_at": 1, "canceled_at": 1,
+                "liquidated_at": 1, "ended_at": 1,
             },
         ).to_list(10000),
         db.invoices.find(
@@ -2073,7 +2126,7 @@ async def get_alerts(user: dict = Depends(get_current_user)):
             continue
 
         for month in candidate_months:
-            contract = _contract_for_month_loaded(contracts_by_room, room.get("id"), month)
+            contract = _contract_for_month_loaded(contracts_by_room, room.get("id"), month, today_date)
             if not contract:
                 continue
             schedule = _room_schedule_loaded(room, contract, month)
@@ -2095,6 +2148,9 @@ async def get_alerts(user: dict = Depends(get_current_user)):
                 "room_id": room.get("id"),
                 "room_name": room.get("room_name", "—"),
                 "contract_id": contract.get("id"),
+                "contract_status": contract.get("status"),
+                "contract_start_date": contract.get("start_date"),
+                "contract_end_date": contract.get("end_date"),
                 "billing_month": month,
                 "invoice_issue_day": schedule["invoice_issue_day"],
                 "issue_date": schedule["scheduled_issue_date"],
@@ -2111,6 +2167,18 @@ async def get_alerts(user: dict = Depends(get_current_user)):
     issue_sort = lambda x: (x["property_name"], x["room_name"], x["billing_month"])
     invoice_issue_due_today.sort(key=issue_sort)
     invoice_issue_overdue.sort(key=lambda x: (-x["days_late"], *issue_sort(x)))
+
+    # Final defensive filter: even if a legacy record slipped through an upstream
+    # query, never return an invoice-issue alert unless its contract is live today.
+    live_contract_ids = {
+        c.get("id") for c in contracts if _contract_is_live_today(c, today_date)
+    }
+    invoice_issue_due_today = [
+        item for item in invoice_issue_due_today if item.get("contract_id") in live_contract_ids
+    ]
+    invoice_issue_overdue = [
+        item for item in invoice_issue_overdue if item.get("contract_id") in live_contract_ids
+    ]
 
     # ---------------- Collection alerts ----------------
     # Resolve carry-forward targets with one bulk query instead of one lookup per invoice.
@@ -2204,6 +2272,7 @@ async def get_alerts(user: dict = Depends(get_current_user)):
         "as_of_date": today_date.isoformat(),
         "timezone": "Asia/Ho_Chi_Minh",
         "issue_overdue_retention_days": 30,
+        "invoice_issue_contract_policy": "live_today_only",
         "expiring_contracts": expiring,
         "invoice_issue_due_today": invoice_issue_due_today,
         "invoice_issue_overdue": invoice_issue_overdue,
