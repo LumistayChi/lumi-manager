@@ -4,12 +4,13 @@ import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../../components/ui/dialog";
+import { ContractExtraFeesEditor } from "../Contracts/ContractExtraFeesEditor";
 
 export function ContractsTab({
   room, contracts, activeTenants, activeContract,
   contractOpen, setContractOpen, contractForm, setContractForm,
   addContract, toggleContractTenant,
-  openRenew, terminate,
+  openRenew, terminate, openFees,
 }) {
   return (
     <>
@@ -20,7 +21,7 @@ export function ContractsTab({
               <Plus className="h-4 w-4 mr-2" />Tạo hợp đồng cho phòng này
             </Button>
           </DialogTrigger>
-          <DialogContent className="bg-white max-w-xl">
+          <DialogContent className="bg-white max-w-3xl max-h-[90vh] overflow-y-auto">
             <DialogHeader><DialogTitle>Tạo hợp đồng · Phòng {room.room_name}</DialogTitle></DialogHeader>
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
@@ -47,6 +48,7 @@ export function ContractsTab({
                   {activeTenants.length === 0 && <div className="text-xs text-slate-400 p-2">Chưa có khách — thêm ở tab "Khách thuê"</div>}
                 </div>
               </div>
+              <ContractExtraFeesEditor fees={contractForm.extra_fees || []} setFees={(extra_fees) => setContractForm({ ...contractForm, extra_fees })} contractStart={contractForm.start_date} contractEnd={contractForm.end_date} />
               <div><Label>Ghi chú</Label><Input value={contractForm.note} onChange={(e) => setContractForm({ ...contractForm, note: e.target.value })} /></div>
             </div>
             <DialogFooter><Button data-testid="room-contract-submit" onClick={addContract} className="bg-blue-600 hover:bg-blue-700">Tạo hợp đồng</Button></DialogFooter>
@@ -82,12 +84,16 @@ export function ContractsTab({
               <div><div className="text-slate-500 text-xs">Giá thuê</div><div className="font-mono-tabular font-bold">{fmtVND(c.rent_price)}</div></div>
               <div><div className="text-slate-500 text-xs">Khách thuê</div><div>{c.tenant_ids?.length || 0} người</div></div>
               <div><div className="text-slate-500 text-xs">Chu kỳ hoá đơn</div><div className="font-mono-tabular font-semibold">Ngày {c.invoice_issue_day || room.invoice_issue_day || 1} · hạn +5 ngày</div></div>
+              <div><div className="text-slate-500 text-xs">Phí ngoài</div><div className="font-mono-tabular font-semibold">{(c.extra_fees || []).length} khoản · {fmtVND((c.extra_fees || []).reduce((sum, f) => sum + (Number(f.amount) || 0), 0))}/tháng</div></div>
             </div>
-            {(c.display_status === "active" || c.display_status === "expiring_soon") && (
-              <div className="mt-4 flex gap-2">
+            {(c.display_status === "active" || c.display_status === "expiring_soon") ? (
+              <div className="mt-4 flex gap-2 flex-wrap">
+                <Button size="sm" variant="outline" onClick={() => openFees(c)}>Sửa phí ngoài</Button>
                 <Button size="sm" variant="outline" className="flex-1" onClick={() => openRenew(c)}><RefreshCw className="h-3.5 w-3.5 mr-1" />Gia hạn</Button>
                 <Button size="sm" variant="outline" className="flex-1" onClick={() => terminate(c)}><X className="h-3.5 w-3.5 mr-1" />Thanh lý</Button>
               </div>
+            ) : (
+              <div className="mt-4"><Button size="sm" variant="outline" onClick={() => openFees(c)}>Xem / sửa phí ngoài</Button></div>
             )}
           </div>
         ))}
