@@ -37,7 +37,7 @@ export function PaymentOverridesSection({
                 <div><b>STK:</b> <span className="font-mono-tabular">{ov.payment_account_number || "—"}</span></div>
                 <div><b>Chủ TK:</b> {ov.payment_account_holder || "—"}</div>
               </div>
-              {ov.payment_qr_image && <img src={ov.payment_qr_image} alt="QR" className="mt-3 h-20 w-20 object-contain border rounded" />}
+              <div className="mt-3 text-[11px] text-slate-400">QR và ghi chú chi tiết chỉ tải khi bấm Sửa, giúp trang mở nhanh hơn.</div>
             </div>
           ))}
           {overrides.length === 0 && <div className="col-span-full text-center py-10 text-slate-400 bg-white rounded-2xl border border-dashed border-slate-200">Chưa có cấu hình tháng riêng — dùng thông tin mặc định của căn hộ.</div>}
