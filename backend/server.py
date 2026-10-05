@@ -38,7 +38,7 @@ APP_ENV = os.environ.get("APP_ENV", "development").lower()
 ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").lower() == "true"
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true" if APP_ENV == "production" else "false").lower() == "true"
 
-SCHEMA_VERSION = "v2-2026-10-contract-expiry-fix"
+SCHEMA_VERSION = "v2-2026-10-contract-fees-perf"
 
 # ------------------- Helpers -------------------
 def now_iso() -> str:
@@ -158,10 +158,18 @@ class TenantIn(BaseModel):
     status: Literal["staying", "left"] = "staying"
 
 # Contract - multiple tenants
+class ContractExtraFeeIn(BaseModel):
+    id: Optional[str] = None
+    name: str
+    amount: float = Field(ge=0)
+    start_date: str
+    end_date: str
+    note: Optional[str] = ""
+
 class ContractIn(BaseModel):
     room_id: str
     contract_code: Optional[str] = ""
-    tenant_ids: List[str] = []
+    tenant_ids: List[str] = Field(default_factory=list)
     start_date: str
     end_date: str
     deposit_amount: float = 0
@@ -169,12 +177,19 @@ class ContractIn(BaseModel):
     # Snapshot of the room's monthly invoice day for this contract term.
     # It can be changed when a new contract/renewal starts.
     invoice_issue_day: Optional[int] = Field(default=None, ge=1, le=31)
+    # Recurring monthly contract charges (free-form names such as A/B/C),
+    # active only within each fee's own date range.
+    extra_fees: List[ContractExtraFeeIn] = Field(default_factory=list)
     note: Optional[str] = ""
 
 class ContractRenewIn(BaseModel):
     new_end_date: str
     new_rent_price: Optional[float] = None
     new_invoice_issue_day: Optional[int] = Field(default=None, ge=1, le=31)
+    new_extra_fees: Optional[List[ContractExtraFeeIn]] = None
+
+class ContractExtraFeesUpdateIn(BaseModel):
+    extra_fees: List[ContractExtraFeeIn] = Field(default_factory=list)
 
 # Meter reading
 class MeterReadingIn(BaseModel):
@@ -261,6 +276,71 @@ async def active_contract_for_room(room_id: str) -> Optional[dict]:
         {"_id": 0},
     )
 
+
+def _normalize_contract_extra_fees(fees, contract_start: str, contract_end: str) -> list:
+    """Validate and freeze recurring contract fees as plain MongoDB documents."""
+    if len(fees or []) > 30:
+        raise HTTPException(400, "Mỗi hợp đồng tối đa 30 khoản phí ngoài")
+    try:
+        c_start = datetime.strptime(contract_start, "%Y-%m-%d").date()
+        c_end = datetime.strptime(contract_end, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Thời hạn hợp đồng không hợp lệ")
+
+    out = []
+    for raw in fees or []:
+        item = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+        name = (item.get("name") or "").strip()
+        if not name:
+            raise HTTPException(400, "Tên phí ngoài không được để trống")
+        try:
+            start = datetime.strptime(item.get("start_date") or "", "%Y-%m-%d").date()
+            end = datetime.strptime(item.get("end_date") or "", "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Thời hạn của phí '{name}' không hợp lệ")
+        if end < start:
+            raise HTTPException(400, f"Ngày kết thúc của phí '{name}' phải sau ngày bắt đầu")
+        if start < c_start or end > c_end:
+            raise HTTPException(400, f"Thời hạn phí '{name}' phải nằm trong thời hạn hợp đồng")
+        out.append({
+            "id": item.get("id") or new_id(),
+            "name": name,
+            "amount": float(item.get("amount") or 0),
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "note": (item.get("note") or "").strip(),
+        })
+    return out
+
+
+def _contract_extra_fees_for_month(contract: Optional[dict], billing_month: str) -> tuple[list, float]:
+    """Return recurring contract fees whose own date range overlaps the billing month.
+
+    A fee is charged once for every billing month that overlaps its configured
+    period. We intentionally do not prorate partial months; this keeps the rule
+    explicit and predictable for operations.
+    """
+    if not contract:
+        return [], 0.0
+    first, last = _month_bounds(billing_month)
+    applied = []
+    total = 0.0
+    for fee in contract.get("extra_fees") or []:
+        sd, ed = fee.get("start_date"), fee.get("end_date")
+        if not sd or not ed or ed < first or sd > last:
+            continue
+        rec = {
+            "id": fee.get("id") or new_id(),
+            "name": fee.get("name") or "Phí ngoài",
+            "amount": float(fee.get("amount") or 0),
+            "start_date": sd,
+            "end_date": ed,
+            "note": fee.get("note") or "",
+        }
+        applied.append(rec)
+        total += rec["amount"]
+    return applied, total
+
 def _invoice_date_for_month(billing_month: str, issue_day: int) -> date:
     """Return the configured monthly issue date, clamping 29-31 in short months."""
     y, m = map(int, billing_month.split("-"))
@@ -294,30 +374,26 @@ async def contract_for_room_month(room_id: str, billing_month: str) -> Optional[
             return contract
     return None
 
-async def room_invoice_schedule(room_id: str, billing_month: str) -> dict:
-    """Resolve invoice schedule from the contract term, falling back to room default."""
-    room = await db.rooms.find_one({"id": room_id}, {"_id": 0})
-    if not room:
-        raise HTTPException(404, "Không tìm thấy phòng")
-    contract = await contract_for_room_month(room_id, billing_month)
+def _invoice_schedule_from_loaded(room: dict, contract: Optional[dict], billing_month: str) -> dict:
     issue_day = (contract or {}).get("invoice_issue_day") or room.get("invoice_issue_day") or 1
     issue_date = _invoice_date_for_month(billing_month, issue_day)
-    # For the first contract month, never require an invoice before the contract starts.
     if contract and contract.get("start_date", "")[:7] == billing_month:
         try:
             contract_start = datetime.strptime(contract["start_date"], "%Y-%m-%d").date()
-            if contract_start > issue_date:
-                issue_date = contract_start
+            if contract_start > issue_date: issue_date = contract_start
         except (ValueError, TypeError):
             pass
     due_date = issue_date + timedelta(days=5)
-    return {
-        "room": room,
-        "contract": contract,
-        "invoice_issue_day": int(issue_day),
-        "scheduled_issue_date": issue_date.isoformat(),
-        "default_due_date": due_date.isoformat(),
-    }
+    return {"room": room, "contract": contract, "invoice_issue_day": int(issue_day),
+            "scheduled_issue_date": issue_date.isoformat(), "default_due_date": due_date.isoformat()}
+
+async def room_invoice_schedule(room_id: str, billing_month: str) -> dict:
+    """Resolve invoice schedule from the contract term, falling back to room default."""
+    room_task = db.rooms.find_one({"id": room_id}, {"_id": 0})
+    contract_task = contract_for_room_month(room_id, billing_month)
+    room, contract = await asyncio.gather(room_task, contract_task)
+    if not room: raise HTTPException(404, "Không tìm thấy phòng")
+    return _invoice_schedule_from_loaded(room, contract, billing_month)
 
 # ------------------- Auth -------------------
 @api.post("/auth/register")
@@ -357,13 +433,41 @@ async def me(user: dict = Depends(get_current_user)):
 # ------------------- Properties -------------------
 @api.get("/properties")
 async def list_properties(user: dict = Depends(get_current_user)):
-    props = await db.properties.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
-    # add room counts
+    """Property cards with room counts in two bulk queries (no per-property N+1)."""
+    props_task = db.properties.find(
+        {}, {"_id": 0, "id": 1, "created_at": 1, "name": 1, "address": 1, "note": 1, "status": 1}
+    ).sort("created_at", -1).to_list(1000)
+    counts_task = db.rooms.aggregate([
+        {"$group": {
+            "_id": {"property_id": "$property_id", "status": "$status"},
+            "count": {"$sum": 1},
+        }}
+    ]).to_list(10000)
+    props, counts = await asyncio.gather(props_task, counts_task)
+    summary = {}
+    for row in counts:
+        key = (row.get("_id") or {}).get("property_id")
+        status = (row.get("_id") or {}).get("status")
+        if not key:
+            continue
+        stat = summary.setdefault(key, {"total": 0, "occupied": 0, "available": 0})
+        n = int(row.get("count") or 0)
+        stat["total"] += n
+        if status == "occupied": stat["occupied"] += n
+        if status == "available": stat["available"] += n
     for p in props:
-        p["rooms_total"] = await db.rooms.count_documents({"property_id": p["id"]})
-        p["rooms_occupied"] = await db.rooms.count_documents({"property_id": p["id"], "status": "occupied"})
-        p["rooms_available"] = await db.rooms.count_documents({"property_id": p["id"], "status": "available"})
+        stat = summary.get(p.get("id"), {})
+        p["rooms_total"] = stat.get("total", 0)
+        p["rooms_occupied"] = stat.get("occupied", 0)
+        p["rooms_available"] = stat.get("available", 0)
     return props
+
+@api.get("/properties/{pid}")
+async def get_property(pid: str, user: dict = Depends(get_current_user)):
+    prop = await db.properties.find_one({"id": pid}, {"_id": 0})
+    if not prop:
+        raise HTTPException(404, "Không tìm thấy căn hộ / nhà trọ")
+    return prop
 
 @api.post("/properties")
 async def create_property(data: PropertyIn, user: dict = Depends(require_owner)):
@@ -389,18 +493,42 @@ async def archive_property(pid: str, user: dict = Depends(require_owner)):
 # ------------------- Rooms -------------------
 @api.get("/properties/{pid}/rooms")
 async def list_rooms_of_property(pid: str, user: dict = Depends(get_current_user)):
-    rooms = await db.rooms.find({"property_id": pid}, {"_id": 0}).sort("room_name", 1).to_list(500)
-    for r in rooms:
-        r["active_tenants_count"] = await active_tenant_count(r["id"])
+    rooms = await db.rooms.find({"property_id": pid}, {"_id": 0}).sort("room_name", 1).to_list(2000)
+    if not rooms:
+        return []
+    ids = [r["id"] for r in rooms]
+    counts = await db.tenants.aggregate([
+        {"$match": {"room_id": {"$in": ids}, "status": "staying"}},
+        {"$group": {"_id": "$room_id", "count": {"$sum": 1}}},
+    ]).to_list(len(ids))
+    count_map = {x["_id"]: int(x.get("count") or 0) for x in counts}
+    for r in rooms: r["active_tenants_count"] = count_map.get(r["id"], 0)
     return rooms
 
 @api.get("/rooms")
 async def list_rooms(property_id: Optional[str] = None, user: dict = Depends(get_current_user)):
     filt = {"property_id": property_id} if property_id else {}
-    rooms = await db.rooms.find(filt, {"_id": 0}).sort("room_name", 1).to_list(1000)
-    for r in rooms:
-        r["active_tenants_count"] = await active_tenant_count(r["id"])
+    rooms = await db.rooms.find(filt, {"_id": 0}).sort([("property_id", 1), ("room_name", 1)]).to_list(10000)
+    if not rooms:
+        return []
+    ids = [r["id"] for r in rooms]
+    counts = await db.tenants.aggregate([
+        {"$match": {"room_id": {"$in": ids}, "status": "staying"}},
+        {"$group": {"_id": "$room_id", "count": {"$sum": 1}}},
+    ]).to_list(len(ids))
+    count_map = {x["_id"]: int(x.get("count") or 0) for x in counts}
+    for r in rooms: r["active_tenants_count"] = count_map.get(r["id"], 0)
     return rooms
+
+@api.get("/rooms/{rid}")
+async def get_room(rid: str, user: dict = Depends(get_current_user)):
+    room_task = db.rooms.find_one({"id": rid}, {"_id": 0})
+    count_task = db.tenants.count_documents({"room_id": rid, "status": "staying"})
+    room, count = await asyncio.gather(room_task, count_task)
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    room["active_tenants_count"] = int(count or 0)
+    return room
 
 @api.post("/properties/{pid}/rooms")
 async def create_room(pid: str, data: RoomIn, user: dict = Depends(get_current_user)):
@@ -486,14 +614,92 @@ async def archive_tenant(tid: str, user: dict = Depends(require_owner)):
     return {"ok": True, "archived": False}
 
 # ------------------- Contracts -------------------
+@api.get("/contracts/meta")
+async def contracts_meta(user: dict = Depends(get_current_user)):
+    """Lightweight data needed to create/filter contracts, without room tenant counts."""
+    day = today().isoformat()
+    props_task = db.properties.find({}, {"_id": 0, "id": 1, "name": 1, "status": 1}).sort("name", 1).to_list(1000)
+    rooms_task = db.rooms.find(
+        {"status": {"$ne": "inactive"}},
+        {"_id": 0, "id": 1, "room_name": 1, "property_id": 1, "rent_price": 1, "invoice_issue_day": 1, "status": 1},
+    ).sort([("property_id", 1), ("room_name", 1)]).to_list(10000)
+    tenants_task = db.tenants.find(
+        {"status": "staying"}, {"_id": 0, "id": 1, "full_name": 1, "phone": 1, "room_id": 1, "status": 1}
+    ).sort("full_name", 1).to_list(10000)
+    active_task = db.contracts.distinct("room_id", {
+        "status": "active", "start_date": {"$lte": day}, "end_date": {"$gte": day}
+    })
+    properties, rooms, tenants, blocked = await asyncio.gather(props_task, rooms_task, tenants_task, active_task)
+    blocked = set(blocked)
+    for room in rooms:
+        room["has_effective_contract"] = room.get("id") in blocked
+    return {"properties": properties, "rooms": rooms, "tenants": tenants}
+
+@api.get("/rooms/{rid}/contracts")
+async def list_contracts_of_room(rid: str, user: dict = Depends(get_current_user)):
+    contracts = await db.contracts.find({"room_id": rid}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return [await compute_contract_status(c) for c in contracts]
+
 @api.get("/contracts")
-async def list_contracts(user: dict = Depends(get_current_user)):
-    contracts = await db.contracts.find({}, {"_id": 0}).sort("created_at", -1).to_list(2000)
-    out = []
-    for c in contracts:
+async def list_contracts(
+    property_id: Optional[str] = None,
+    status: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 30,
+    paginated: bool = False,
+    user: dict = Depends(get_current_user),
+):
+    """Contract list with optional server-side filtering/pagination.
+
+    Legacy callers can omit paginated and still receive an array. The Contracts
+    management screen uses paginated=true to avoid loading thousands of records.
+    """
+    filt = {}
+    if property_id and property_id != "all":
+        filt["property_id"] = property_id
+    day = today().isoformat()
+    soon = (today() + timedelta(days=30)).isoformat()
+    if status and status != "all":
+        if status == "active":
+            filt.update({"status": "active", "end_date": {"$gt": soon}})
+        elif status == "expiring_soon":
+            filt.update({"status": "active", "end_date": {"$gte": day, "$lte": soon}})
+        elif status == "expired":
+            filt.update({"status": "active", "end_date": {"$lt": day}})
+        elif status == "terminated":
+            filt["status"] = "terminated"
+        else:
+            raise HTTPException(400, "Trạng thái hợp đồng không hợp lệ")
+
+    if not paginated:
+        docs = await db.contracts.find(filt, {"_id": 0}).sort("created_at", -1).to_list(2000)
+        return [await compute_contract_status(c) for c in docs]
+
+    page = max(1, int(page or 1)); page_size = min(100, max(10, int(page_size or 30)))
+    cursor = db.contracts.find(filt, {"_id": 0}).sort("created_at", -1).skip((page-1)*page_size).limit(page_size)
+    total_task = db.contracts.count_documents(filt)
+    docs_task = cursor.to_list(page_size)
+    total, docs = await asyncio.gather(total_task, docs_task)
+
+    room_ids = list({c.get("room_id") for c in docs if c.get("room_id")})
+    tenant_ids = list({tid for c in docs for tid in (c.get("tenant_ids") or [])})
+    rooms_task = db.rooms.find({"id": {"$in": room_ids}}, {"_id": 0, "id": 1, "room_name": 1, "property_id": 1}).to_list(len(room_ids) or 1)
+    tenants_task = db.tenants.find({"id": {"$in": tenant_ids}}, {"_id": 0, "id": 1, "full_name": 1}).to_list(len(tenant_ids) or 1)
+    rooms, tenants = await asyncio.gather(rooms_task, tenants_task)
+    room_map = {r["id"]: r for r in rooms}; tenant_map = {t["id"]: t.get("full_name") for t in tenants}
+    prop_ids = list({(room_map.get(rid) or {}).get("property_id") for rid in room_ids if (room_map.get(rid) or {}).get("property_id")})
+    props = await db.properties.find({"id": {"$in": prop_ids}}, {"_id": 0, "id": 1, "name": 1}).to_list(len(prop_ids) or 1)
+    prop_map = {p["id"]: p.get("name") for p in props}
+    out=[]
+    for c in docs:
         c = await compute_contract_status(c)
+        r = room_map.get(c.get("room_id")) or {}
+        c["room_name"] = r.get("room_name")
+        c["property_name"] = prop_map.get(r.get("property_id"))
+        c["tenant_names"] = [tenant_map.get(tid) for tid in (c.get("tenant_ids") or []) if tenant_map.get(tid)]
         out.append(c)
-    return out
+    total_pages = max(1, (total + page_size - 1)//page_size) if total else 1
+    return {"items": out, "page": page, "page_size": page_size, "total": total, "total_pages": total_pages}
 
 @api.post("/contracts")
 async def create_contract(data: ContractIn, user: dict = Depends(get_current_user)):
@@ -529,6 +735,8 @@ async def create_contract(data: ContractIn, user: dict = Depends(get_current_use
         raise HTTPException(404, "Không tìm thấy phòng")
     contract_payload = data.model_dump()
     contract_payload["invoice_issue_day"] = int(data.invoice_issue_day or room.get("invoice_issue_day") or 1)
+    contract_payload["extra_fees"] = _normalize_contract_extra_fees(data.extra_fees, data.start_date, data.end_date)
+    contract_payload["property_id"] = room.get("property_id")
     doc = {"id": new_id(), "created_at": now_iso(), "status": "active",
            **contract_payload, "contract_code": code}
     await db.contracts.insert_one(doc)
@@ -552,6 +760,8 @@ async def update_contract(cid: str, data: ContractIn, user: dict = Depends(get_c
     payload = data.model_dump()
     room = await db.rooms.find_one({"id": data.room_id}, {"_id": 0})
     payload["invoice_issue_day"] = int(data.invoice_issue_day or (room or {}).get("invoice_issue_day") or 1)
+    payload["extra_fees"] = _normalize_contract_extra_fees(data.extra_fees, data.start_date, data.end_date)
+    payload["property_id"] = (room or {}).get("property_id")
     await db.contracts.update_one({"id": cid}, {"$set": payload})
     if c.get("status") == "active":
         await db.rooms.update_one({"id": data.room_id}, {"$set": {"invoice_issue_day": payload["invoice_issue_day"]}})
@@ -573,8 +783,20 @@ async def renew_contract(cid: str, data: ContractRenewIn, user: dict = Depends(g
     patch = {"end_date": data.new_end_date, "status": "active", "invoice_issue_day": issue_day}
     if data.new_rent_price is not None:
         patch["rent_price"] = data.new_rent_price
+    if data.new_extra_fees is not None:
+        patch["extra_fees"] = _normalize_contract_extra_fees(data.new_extra_fees, current.get("start_date"), data.new_end_date)
     await db.contracts.update_one({"id": cid}, {"$set": patch})
     await db.rooms.update_one({"id": current["room_id"]}, {"$set": {"invoice_issue_day": issue_day}})
+    doc = await db.contracts.find_one({"id": cid}, {"_id": 0})
+    return await compute_contract_status(doc)
+
+@api.put("/contracts/{cid}/extra-fees")
+async def update_contract_extra_fees(cid: str, data: ContractExtraFeesUpdateIn, user: dict = Depends(get_current_user)):
+    contract = await db.contracts.find_one({"id": cid}, {"_id": 0})
+    if not contract:
+        raise HTTPException(404, "Không tìm thấy hợp đồng")
+    fees = _normalize_contract_extra_fees(data.extra_fees, contract.get("start_date"), contract.get("end_date"))
+    await db.contracts.update_one({"id": cid}, {"$set": {"extra_fees": fees, "updated_at": now_iso()}})
     doc = await db.contracts.find_one({"id": cid}, {"_id": 0})
     return await compute_contract_status(doc)
 
@@ -907,6 +1129,7 @@ async def list_invoices(
         # These arrays can grow over time and are only needed in the detail dialog.
         "payment_history": 0,
         "applied_promotions": 0,
+        "contract_extra_fees": 0,
     }
     cursor = (
         db.invoices.find(filt, projection)
@@ -937,113 +1160,90 @@ async def get_invoice(iid: str, user: dict = Depends(get_current_user)):
 @api.get("/invoices-preview")
 async def preview_invoice(room_id: str, billing_month: str, extra_amount: float = 0,
                          discount_amount: float = 0, user: dict = Depends(get_current_user)):
-    """Preview current-month charges plus any unpaid debt from the latest issued invoice."""
-    room = await db.rooms.find_one({"id": room_id}, {"_id": 0})
-    if not room:
-        raise HTTPException(404, "Không tìm thấy phòng")
-    meter = await db.meter_readings.find_one({"room_id": room_id, "billing_month": billing_month})
-    tenants_count = await active_tenant_count(room_id)
-    contract = await contract_for_room_month(room_id, billing_month)
+    """Fast invoice preview: parallelise independent reads and avoid duplicate schedule queries."""
+    room_task = db.rooms.find_one({"id": room_id}, {"_id": 0})
+    meter_task = db.meter_readings.find_one({"room_id": room_id, "billing_month": billing_month}, {"_id": 0})
+    tenants_task = active_tenant_count(room_id)
+    contract_task = contract_for_room_month(room_id, billing_month)
+    dup_task = db.invoices.find_one({"room_id": room_id, "billing_month": billing_month, "status": {"$ne": "cancelled"}}, {"_id": 0, "id": 1})
+    room, meter, tenants_count, contract, dup = await asyncio.gather(room_task, meter_task, tenants_task, contract_task, dup_task)
+    if not room: raise HTTPException(404, "Không tìm thấy phòng")
+
     room_rent = contract.get("rent_price") if contract else room.get("rent_price", 0)
     water_price = room.get("water_price_per_person", 0)
     water_amount = tenants_count * water_price
     electricity_amount = meter["amount"] if meter else 0
     service_amount = room.get("service_fee_per_room", 0)
     subtotal = room_rent + electricity_amount + water_amount + service_amount
-    auto_disc, auto_ext, applied = await compute_room_promotions(room_id, billing_month, subtotal)
+    contract_extra_fees, contract_extra_amount = _contract_extra_fees_for_month(contract, billing_month)
+    promo_task = compute_room_promotions(room_id, billing_month, subtotal)
+    debt_task = _previous_invoice_debt(room_id, billing_month)
+    (auto_disc, auto_ext, applied), (previous_debt, debt_source) = await asyncio.gather(promo_task, debt_task)
     final_extra = extra_amount + auto_ext
     final_disc = discount_amount + auto_disc
-    current_charges = max(0.0, subtotal + final_extra - final_disc)
-    previous_debt, debt_source = await _previous_invoice_debt(room_id, billing_month)
+    current_charges = max(0.0, subtotal + contract_extra_amount + final_extra - final_disc)
     total = current_charges + previous_debt
-    schedule = await room_invoice_schedule(room_id, billing_month)
-    dup = await db.invoices.find_one({"room_id": room_id, "billing_month": billing_month,
-                                     "status": {"$ne": "cancelled"}})
+    schedule = _invoice_schedule_from_loaded(room, contract, billing_month)
     return {
-        "invoice_issue_day": schedule["invoice_issue_day"],
-        "scheduled_issue_date": schedule["scheduled_issue_date"],
-        "default_due_date": schedule["default_due_date"],
-        "room_rent": room_rent, "service_amount": service_amount,
-        "water_price_per_person": water_price, "tenants_count": tenants_count,
-        "water_amount": water_amount,
+        "invoice_issue_day": schedule["invoice_issue_day"], "scheduled_issue_date": schedule["scheduled_issue_date"],
+        "default_due_date": schedule["default_due_date"], "room_rent": room_rent, "service_amount": service_amount,
+        "contract_extra_fees": contract_extra_fees, "contract_extra_amount": contract_extra_amount,
+        "water_price_per_person": water_price, "tenants_count": tenants_count, "water_amount": water_amount,
         "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
         "electricity_unit_price": meter["unit_price"] if meter else room.get("electricity_price_per_kwh", 0),
-        "electricity_amount": electricity_amount,
-        "has_meter_reading": bool(meter),
-        "extra_amount": final_extra, "discount_amount": final_disc,
-        "manual_extra": extra_amount, "manual_discount": discount_amount,
-        "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
-        "applied_promotions": applied,
-        "current_charges_amount": current_charges,
+        "electricity_amount": electricity_amount, "has_meter_reading": bool(meter),
+        "extra_amount": final_extra, "discount_amount": final_disc, "manual_extra": extra_amount,
+        "manual_discount": discount_amount, "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
+        "applied_promotions": applied, "current_charges_amount": current_charges,
         "previous_debt_amount": previous_debt,
         "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
         "previous_debt_billing_month": debt_source.get("billing_month") if debt_source and previous_debt > 0 else None,
-        "total_amount": total,
-        "has_existing_invoice": bool(dup),
+        "total_amount": total, "has_existing_invoice": bool(dup),
     }
 
 @api.post("/invoices/generate")
 async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_current_user)):
-    """Create a draft monthly invoice. Outstanding debt is rechecked again at issue time."""
-    room = await db.rooms.find_one({"id": data.room_id})
-    if not room:
-        raise HTTPException(404, "Không tìm thấy phòng")
-    dup = await db.invoices.find_one({"room_id": data.room_id, "billing_month": data.billing_month,
-                                     "status": {"$ne": "cancelled"}})
-    if dup:
-        raise HTTPException(400, "Đã có hoá đơn cho phòng trong tháng này")
-    meter = await db.meter_readings.find_one({"room_id": data.room_id, "billing_month": data.billing_month})
+    """Create a draft monthly invoice using parallel lookups and frozen fee snapshots."""
+    room_task = db.rooms.find_one({"id": data.room_id}, {"_id": 0})
+    dup_task = db.invoices.find_one({"room_id": data.room_id, "billing_month": data.billing_month, "status": {"$ne": "cancelled"}}, {"_id": 0, "id": 1})
+    meter_task = db.meter_readings.find_one({"room_id": data.room_id, "billing_month": data.billing_month}, {"_id": 0})
+    tenants_task = active_tenant_count(data.room_id)
+    contract_task = contract_for_room_month(data.room_id, data.billing_month)
+    room, dup, meter, tenants_count, contract = await asyncio.gather(room_task, dup_task, meter_task, tenants_task, contract_task)
+    if not room: raise HTTPException(404, "Không tìm thấy phòng")
+    if dup: raise HTTPException(400, "Đã có hoá đơn cho phòng trong tháng này")
+
     electricity_amount = meter["amount"] if meter else 0
-    tenants_count = await active_tenant_count(data.room_id)
     water_amount = tenants_count * room.get("water_price_per_person", 0)
     service_amount = room.get("service_fee_per_room", 0)
-    room_rent = room.get("rent_price", 0)
-    contract = await contract_for_room_month(data.room_id, data.billing_month)
-    if contract:
-        room_rent = contract.get("rent_price", room_rent)
+    room_rent = contract.get("rent_price", room.get("rent_price", 0)) if contract else room.get("rent_price", 0)
     subtotal = room_rent + electricity_amount + water_amount + service_amount
-    auto_disc, auto_ext, applied = await compute_room_promotions(data.room_id, data.billing_month, subtotal)
-    final_extra = data.extra_amount + auto_ext
-    final_disc = data.discount_amount + auto_disc
-    current_charges = max(0.0, subtotal + final_extra - final_disc)
-    previous_debt, debt_source = await _previous_invoice_debt(data.room_id, data.billing_month)
+    contract_extra_fees, contract_extra_amount = _contract_extra_fees_for_month(contract, data.billing_month)
+    promo_task = compute_room_promotions(data.room_id, data.billing_month, subtotal)
+    debt_task = _previous_invoice_debt(data.room_id, data.billing_month)
+    (auto_disc, auto_ext, applied), (previous_debt, debt_source) = await asyncio.gather(promo_task, debt_task)
+    final_extra = data.extra_amount + auto_ext; final_disc = data.discount_amount + auto_disc
+    current_charges = max(0.0, subtotal + contract_extra_amount + final_extra - final_disc)
     total = current_charges + previous_debt
-    schedule = await room_invoice_schedule(data.room_id, data.billing_month)
+    schedule = _invoice_schedule_from_loaded(room, contract, data.billing_month)
     doc = {
-        "id": new_id(), "created_at": now_iso(),
-        "room_id": data.room_id, "property_id": room.get("property_id"),
-        "contract_id": contract["id"] if contract else None,
-        "billing_month": data.billing_month,
-        "invoice_issue_day": schedule["invoice_issue_day"],
-        "scheduled_issue_date": schedule["scheduled_issue_date"],
-        "room_rent": room_rent,
-        "electricity_amount": electricity_amount,
+        "id": new_id(), "created_at": now_iso(), "room_id": data.room_id, "property_id": room.get("property_id"),
+        "contract_id": contract["id"] if contract else None, "billing_month": data.billing_month,
+        "invoice_issue_day": schedule["invoice_issue_day"], "scheduled_issue_date": schedule["scheduled_issue_date"],
+        "room_rent": room_rent, "electricity_amount": electricity_amount,
         "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
-        "water_amount": water_amount,
-        "tenants_count": tenants_count,
-        "service_amount": service_amount,
-        "extra_amount": final_extra,
-        "discount_amount": final_disc,
-        "manual_extra": data.extra_amount,
-        "manual_discount": data.discount_amount,
-        "auto_promo_extra": auto_ext,
-        "auto_promo_discount": auto_disc,
-        "applied_promotions": applied,
-        "current_charges_amount": current_charges,
+        "water_amount": water_amount, "tenants_count": tenants_count, "service_amount": service_amount,
+        "contract_extra_fees": contract_extra_fees, "contract_extra_amount": contract_extra_amount,
+        "extra_amount": final_extra, "discount_amount": final_disc, "manual_extra": data.extra_amount,
+        "manual_discount": data.discount_amount, "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
+        "applied_promotions": applied, "current_charges_amount": current_charges,
         "previous_debt_amount": previous_debt,
         "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
-        "total_amount": total,
-        "amount_paid": 0.0,
-        "outstanding_amount": total,
-        "payment_history": [],
-        "status": "draft",
-        "note": data.note,
-        "issued_at": None, "due_date": None, "paid_at": None,
-        "debt_carried_to_invoice_id": None,
-        "debt_carried_amount": 0.0,
+        "total_amount": total, "amount_paid": 0.0, "outstanding_amount": total, "payment_history": [],
+        "status": "draft", "note": data.note, "issued_at": None, "due_date": None, "paid_at": None,
+        "debt_carried_to_invoice_id": None, "debt_carried_amount": 0.0,
     }
-    await db.invoices.insert_one(doc)
-    return _invoice_response(doc)
+    await db.invoices.insert_one(doc); return _invoice_response(doc)
 
 @api.put("/invoices/{iid}/status")
 async def update_invoice_status(iid: str, data: InvoiceStatusIn, user: dict = Depends(get_current_user)):
@@ -1460,7 +1660,20 @@ class PaymentOverrideIn(BaseModel):
 # ------------------- Payment overrides (per property per month) -------------------
 @api.get("/properties/{pid}/payment-overrides")
 async def list_overrides(pid: str, user: dict = Depends(get_current_user)):
-    return await db.payment_overrides.find({"property_id": pid}, {"_id": 0}).sort("billing_month", -1).to_list(500)
+    """Lightweight monthly payment override list; large QR images are loaded only on edit/print."""
+    return await db.payment_overrides.find(
+        {"property_id": pid},
+        {"_id": 0, "id": 1, "property_id": 1, "billing_month": 1, "invoice_title": 1,
+         "payment_bank_name": 1, "payment_account_number": 1, "payment_account_holder": 1,
+         "payment_transfer_note": 1},
+    ).sort("billing_month", -1).to_list(500)
+
+@api.get("/properties/{pid}/payment-overrides/{month}")
+async def get_override(pid: str, month: str, user: dict = Depends(get_current_user)):
+    doc = await db.payment_overrides.find_one({"property_id": pid, "billing_month": month}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Không tìm thấy cấu hình thanh toán tháng")
+    return doc
 
 @api.post("/properties/{pid}/payment-overrides")
 async def upsert_override(pid: str, data: PaymentOverrideIn, user: dict = Depends(get_current_user)):
@@ -2226,6 +2439,21 @@ async def backfill_room_invoice_days():
         await db.contracts.bulk_write(ops, ordered=False)
 
 
+async def backfill_contract_property_ids():
+    """Denormalise property_id and initialise legacy recurring-fee arrays."""
+    await db.contracts.update_many({"extra_fees": {"$exists": False}}, {"$set": {"extra_fees": []}})
+    legacy = await db.contracts.find(
+        {"$or": [{"property_id": {"$exists": False}}, {"property_id": None}]},
+        {"_id": 0, "id": 1, "room_id": 1},
+    ).to_list(20000)
+    if not legacy: return
+    room_ids = list({x.get("room_id") for x in legacy if x.get("room_id")})
+    rooms = await db.rooms.find({"id": {"$in": room_ids}}, {"_id": 0, "id": 1, "property_id": 1}).to_list(len(room_ids) or 1)
+    pmap = {r.get("id"): r.get("property_id") for r in rooms}
+    ops = [UpdateOne({"id": c["id"]}, {"$set": {"property_id": pmap.get(c.get("room_id"))}})
+           for c in legacy if c.get("id") and pmap.get(c.get("room_id"))]
+    if ops: await db.contracts.bulk_write(ops, ordered=False)
+
 async def backfill_invoice_property_ids():
     """Denormalise property_id onto legacy invoices for fast filtering/reporting."""
     legacy = await db.invoices.find(
@@ -2284,12 +2512,14 @@ async def ensure_query_indexes():
         db.rooms.create_index([("property_id", 1), ("status", 1)]),
         db.properties.create_index([("id", 1)]),
         db.contracts.create_index([("room_id", 1), ("status", 1), ("start_date", -1), ("end_date", 1)]),
+        db.contracts.create_index([("property_id", 1), ("status", 1), ("end_date", 1), ("created_at", -1)]),
         db.invoices.create_index([("room_id", 1), ("billing_month", 1), ("status", 1)]),
         db.invoices.create_index([("property_id", 1), ("billing_month", -1), ("status", 1), ("created_at", -1)]),
         db.invoices.create_index([("billing_month", -1), ("status", 1), ("created_at", -1)]),
         db.invoices.create_index([("status", 1), ("due_date", 1)]),
         db.invoices.create_index([("id", 1)]),
         db.property_expenses.create_index([("property_id", 1), ("billing_month", -1), ("category", 1)]),
+        db.payment_overrides.create_index([("property_id", 1), ("billing_month", -1)]),
         db.tenants.create_index([("id", 1)]),
     )
 
@@ -2301,6 +2531,7 @@ async def startup():
     await ensure_query_indexes()
     await seed_data()
     await backfill_room_invoice_days()
+    await backfill_contract_property_ids()
     await backfill_invoice_property_ids()
     await _backfill_invoice_payment_fields()
 
