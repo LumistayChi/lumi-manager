@@ -1,7 +1,8 @@
 const fmt = (v) => (v == null || v === 0 ? "" : new Intl.NumberFormat("vi-VN").format(v));
 
 export function InvoiceLineTable({ inv, room, meter, paid, remaining }) {
-  const servicesTotal = (Number(inv.room_rent) || 0) + (Number(inv.electricity_amount) || 0) + (Number(inv.water_amount) || 0) + (Number(inv.service_amount) || 0);
+  const contractExtraTotal = Number(inv.contract_extra_amount) || (inv.contract_extra_fees || []).reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
+  const servicesTotal = (Number(inv.room_rent) || 0) + (Number(inv.electricity_amount) || 0) + (Number(inv.water_amount) || 0) + (Number(inv.service_amount) || 0) + contractExtraTotal;
   return (
     <table className="sheet tbl" style={{ marginTop: -1 }}>
       <thead>
@@ -29,6 +30,7 @@ export function InvoiceLineTable({ inv, room, meter, paid, remaining }) {
         <tr><td className="svc">Nước</td><td></td><td></td><td>{inv.tenants_count}</td><td>Người</td><td>{fmt(room?.water_price_per_person)}</td><td className="right">{fmt(inv.water_amount)}</td></tr>
         <tr><td className="svc">Xe</td><td></td><td></td><td></td><td>Chiếc</td><td></td><td></td></tr>
         <tr><td className="svc">Tiền phòng</td><td></td><td></td><td>1</td><td>Phòng</td><td>{fmt(inv.room_rent)}</td><td className="right">{fmt(inv.room_rent)}</td></tr>
+        {(inv.contract_extra_fees || []).map((f) => <tr key={f.id || f.name}><td className="svc">{f.name}</td><td></td><td></td><td>1</td><td>Tháng</td><td>{fmt(f.amount)}</td><td className="right">{fmt(f.amount)}</td></tr>)}
         <tr><td className="svc">Tổng dịch vụ</td><td colSpan={5}></td><td className="right">{fmt(servicesTotal)}</td></tr>
         <tr><td className="svc">Thu thêm</td><td colSpan={5}></td><td className="right">{fmt(inv.extra_amount)}</td></tr>
         <tr><td className="svc">Giảm Trừ</td><td colSpan={5}></td><td className="right">{inv.discount_amount ? `-${fmt(inv.discount_amount)}` : ""}</td></tr>
