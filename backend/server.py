@@ -38,7 +38,7 @@ APP_ENV = os.environ.get("APP_ENV", "development").lower()
 ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").lower() == "true"
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true" if APP_ENV == "production" else "false").lower() == "true"
 
-SCHEMA_VERSION = "v2-2026-10-contract-fees-perf"
+SCHEMA_VERSION = "v2-2026-10-meter-permissions"
 
 # ------------------- Helpers -------------------
 def now_iso() -> str:
@@ -89,6 +89,16 @@ async def get_current_user(request: Request) -> dict:
 def require_owner(user: dict = Depends(get_current_user)) -> dict:
     if user.get("role") != "owner":
         raise HTTPException(status_code=403, detail="Chỉ chủ nhà mới được thực hiện")
+    return user
+
+def _is_meter_admin(user: dict) -> bool:
+    # The current product stores the administrator role as "owner". Keep
+    # "admin" as a forward-compatible alias if the role name changes later.
+    return user.get("role") in {"owner", "admin"}
+
+def require_meter_admin(user: dict = Depends(get_current_user)) -> dict:
+    if not _is_meter_admin(user):
+        raise HTTPException(status_code=403, detail="Chỉ Admin/Chủ nhà mới được xoá chỉ số điện")
     return user
 
 def set_auth_cookies(response: Response, token: str):
@@ -842,6 +852,43 @@ async def check_expiring(user: dict = Depends(get_current_user)):
             created += 1
     return {"created": created}
 
+async def _enforce_meter_write_access(user: dict, room: dict, billing_month: str) -> dict:
+    """Authorize meter creation/editing for a billing month.
+
+    Admin/owner can write any room and any month. Managers may only write the
+    billing month whose scheduled invoice date is within +/- 3 business days
+    of today (Asia/Ho_Chi_Minh). The schedule follows the contract term first
+    and falls back to the room invoice_issue_day.
+    """
+    if _is_meter_admin(user):
+        return {"allowed": True, "role": "admin"}
+    if user.get("role") != "manager":
+        raise HTTPException(status_code=403, detail="Bạn không có quyền ghi chỉ số điện")
+
+    contract = await contract_for_room_month(room["id"], billing_month)
+    issue_day = (contract or {}).get("invoice_issue_day") or room.get("invoice_issue_day") or 1
+    issue_date = _invoice_date_for_month(billing_month, int(issue_day))
+    window_start = issue_date - timedelta(days=3)
+    window_end = issue_date + timedelta(days=3)
+    business_today = today()
+    if not (window_start <= business_today <= window_end):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Quản lý chỉ được ghi/sửa chỉ số cho kỳ {billing_month} từ "
+                f"{window_start.isoformat()} đến {window_end.isoformat()} "
+                f"(±3 ngày quanh ngày xuất HĐ {issue_date.isoformat()})."
+            ),
+        )
+    return {
+        "allowed": True,
+        "role": "manager",
+        "billing_month": billing_month,
+        "scheduled_issue_date": issue_date.isoformat(),
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
+    }
+
 # ------------------- Meter Readings -------------------
 @api.get("/rooms/{rid}/meter-readings")
 async def list_meter_readings(rid: str, user: dict = Depends(get_current_user)):
@@ -854,12 +901,20 @@ async def list_all_meters(billing_month: Optional[str] = None, user: dict = Depe
 
 @api.post("/rooms/{rid}/meter-readings")
 async def create_meter_reading(rid: str, data: MeterReadingIn, user: dict = Depends(get_current_user)):
+    if data.room_id != rid:
+        raise HTTPException(400, "Phòng trong dữ liệu không khớp với đường dẫn")
     if data.current_reading < data.previous_reading:
         raise HTTPException(400, "Chỉ số cuối kỳ phải >= chỉ số đầu kỳ")
+    room = await db.rooms.find_one({"id": rid}, {"_id": 0})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+
+    # Permission is enforced by the API, not only by the React UI.
+    await _enforce_meter_write_access(user, room, data.billing_month)
+
     existing = await db.meter_readings.find_one({"room_id": rid, "billing_month": data.billing_month})
     if existing:
         raise HTTPException(400, "Đã có bản ghi điện cho phòng này trong tháng")
-    room = await db.rooms.find_one({"id": rid})
     unit = data.unit_price if data.unit_price is not None else room.get("electricity_price_per_kwh", 3500)
     consumed = data.current_reading - data.previous_reading
     doc = {
@@ -870,38 +925,53 @@ async def create_meter_reading(rid: str, data: MeterReadingIn, user: dict = Depe
         "consumed_kwh": consumed,
         "unit_price": unit,
         "amount": consumed * unit,
+        "created_by": user.get("id"),
+        "created_by_email": user.get("email"),
     }
     await db.meter_readings.insert_one(doc)
-    doc.pop("_id", None); return doc
+    doc.pop("_id", None)
+    return doc
 
 @api.put("/meter-readings/{mid}")
 async def update_meter_reading(mid: str, data: MeterReadingIn, user: dict = Depends(get_current_user)):
     if data.current_reading < data.previous_reading:
         raise HTTPException(400, "Chỉ số cuối kỳ phải >= chỉ số đầu kỳ")
 
-    existing = await db.meter_readings.find_one({"id": mid})
+    existing = await db.meter_readings.find_one({"id": mid}, {"_id": 0})
     if not existing:
         raise HTTPException(404, "Không tìm thấy bản ghi điện")
 
-    room = await db.rooms.find_one({"id": data.room_id})
+    # A meter record belongs permanently to its original room/month. This also
+    # prevents a manager from moving an old reading into an allowed window.
+    if data.room_id != existing.get("room_id") or data.billing_month != existing.get("billing_month"):
+        raise HTTPException(400, "Không thể thay đổi phòng hoặc tháng của bản ghi điện đã tạo")
+
+    room = await db.rooms.find_one({"id": existing["room_id"]}, {"_id": 0})
     if not room:
         raise HTTPException(404, "Không tìm thấy phòng")
 
+    await _enforce_meter_write_access(user, room, existing["billing_month"])
+
     unit = data.unit_price if data.unit_price is not None else room.get("electricity_price_per_kwh", 3500)
     consumed = data.current_reading - data.previous_reading
-    patch = {**data.model_dump(), "consumed_kwh": consumed, "unit_price": unit, "amount": consumed * unit}
+    patch = {
+        **data.model_dump(),
+        "consumed_kwh": consumed,
+        "unit_price": unit,
+        "amount": consumed * unit,
+        "updated_at": now_iso(),
+        "updated_by": user.get("id"),
+        "updated_by_email": user.get("email"),
+    }
     await db.meter_readings.update_one({"id": mid}, {"$set": patch})
 
-    # Nếu sửa chỉ số cuối của một tháng, tự đồng bộ chỉ số đầu của tháng kế tiếp
-    # CHỈ khi tháng kế tiếp vẫn đang dùng đúng chỉ số cuối cũ. Nếu người dùng đã
-    # chỉnh tay chỉ số đầu tháng kế tiếp, hệ thống tôn trọng giá trị đó và không ghi đè.
+    # If the ending reading changes, sync the next reading only when its opening
+    # reading still equals the old ending value. A manually corrected opening
+    # value is never overwritten.
     old_current = existing.get("current_reading")
     if old_current is not None and data.current_reading != old_current:
         next_meter = await db.meter_readings.find_one(
-            {
-                "room_id": data.room_id,
-                "billing_month": {"$gt": data.billing_month},
-            },
+            {"room_id": existing["room_id"], "billing_month": {"$gt": existing["billing_month"]}},
             sort=[("billing_month", 1)],
         )
         if next_meter is not None:
@@ -924,9 +994,44 @@ async def update_meter_reading(mid: str, data: MeterReadingIn, user: dict = Depe
     return await db.meter_readings.find_one({"id": mid}, {"_id": 0})
 
 @api.delete("/meter-readings/{mid}")
-async def delete_meter_reading(mid: str, user: dict = Depends(require_owner)):
+async def delete_meter_reading(mid: str, user: dict = Depends(require_meter_admin)):
+    existing = await db.meter_readings.find_one({"id": mid}, {"_id": 0})
+    if not existing:
+        raise HTTPException(404, "Không tìm thấy bản ghi điện")
+
+    # Keep the meter chain sensible after deletion. Only adjust the next month
+    # when it still references the deleted month's ending value.
+    previous_meter, next_meter = await asyncio.gather(
+        db.meter_readings.find_one(
+            {"room_id": existing["room_id"], "billing_month": {"$lt": existing["billing_month"]}},
+            sort=[("billing_month", -1)],
+        ),
+        db.meter_readings.find_one(
+            {"room_id": existing["room_id"], "billing_month": {"$gt": existing["billing_month"]}},
+            sort=[("billing_month", 1)],
+        ),
+    )
     await db.meter_readings.delete_one({"id": mid})
-    return {"ok": True}
+
+    if next_meter is not None and previous_meter is not None:
+        deleted_current = existing.get("current_reading")
+        next_previous = next_meter.get("previous_reading")
+        if deleted_current is not None and next_previous is not None and abs(float(next_previous) - float(deleted_current)) < 1e-9:
+            new_previous = float(previous_meter.get("current_reading") or 0)
+            next_current = float(next_meter.get("current_reading") or 0)
+            if next_current >= new_previous:
+                next_consumed = next_current - new_previous
+                next_unit = float(next_meter.get("unit_price") or 0)
+                await db.meter_readings.update_one(
+                    {"id": next_meter["id"]},
+                    {"$set": {
+                        "previous_reading": new_previous,
+                        "consumed_kwh": next_consumed,
+                        "amount": next_consumed * next_unit,
+                    }},
+                )
+
+    return {"ok": True, "deleted_id": mid}
 
 def _invoice_amount_paid(inv: dict) -> float:
     """Return collected amount, including a safe fallback for legacy paid invoices."""
@@ -2518,6 +2623,8 @@ async def ensure_query_indexes():
         db.invoices.create_index([("billing_month", -1), ("status", 1), ("created_at", -1)]),
         db.invoices.create_index([("status", 1), ("due_date", 1)]),
         db.invoices.create_index([("id", 1)]),
+        db.meter_readings.create_index([("room_id", 1), ("billing_month", -1)]),
+        db.meter_readings.create_index([("id", 1)]),
         db.property_expenses.create_index([("property_id", 1), ("billing_month", -1), ("category", 1)]),
         db.payment_overrides.create_index([("property_id", 1), ("billing_month", -1)]),
         db.tenants.create_index([("id", 1)]),
