@@ -38,7 +38,7 @@ APP_ENV = os.environ.get("APP_ENV", "development").lower()
 ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").lower() == "true"
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true" if APP_ENV == "production" else "false").lower() == "true"
 
-SCHEMA_VERSION = "v2-2026-10-invoice-finance-opt"
+SCHEMA_VERSION = "v2-2026-10-contract-expiry-fix"
 
 # ------------------- Helpers -------------------
 def now_iso() -> str:
@@ -245,9 +245,20 @@ async def active_tenant_count(room_id: str) -> int:
     return await db.tenants.count_documents({"room_id": room_id, "status": "staying"})
 
 async def active_contract_for_room(room_id: str) -> Optional[dict]:
+    """Return only the contract that is actually effective today.
+
+    Legacy records can still have status="active" after their end_date. Those
+    records are historical and must not block a new contract.
+    """
+    day = today().isoformat()
     return await db.contracts.find_one(
-        {"room_id": room_id, "status": {"$in": ["active"]}},
-        {"_id": 0}
+        {
+            "room_id": room_id,
+            "status": "active",
+            "start_date": {"$lte": day},
+            "end_date": {"$gte": day},
+        },
+        {"_id": 0},
     )
 
 def _invoice_date_for_month(billing_month: str, issue_day: int) -> date:
@@ -408,8 +419,14 @@ async def update_room(rid: str, data: RoomIn, user: dict = Depends(get_current_u
     # Editing the room's invoice day from Room Management also changes the
     # current active contract's billing day. Historic issued invoices are untouched.
     if int(previous.get("invoice_issue_day") or 1) != int(data.invoice_issue_day):
+        day = today().isoformat()
         await db.contracts.update_one(
-            {"room_id": rid, "status": "active"},
+            {
+                "room_id": rid,
+                "status": "active",
+                "start_date": {"$lte": day},
+                "end_date": {"$gte": day},
+            },
             {"$set": {"invoice_issue_day": int(data.invoice_issue_day)}},
         )
     return await db.rooms.find_one({"id": rid}, {"_id": 0})
@@ -480,10 +497,32 @@ async def list_contracts(user: dict = Depends(get_current_user)):
 
 @api.post("/contracts")
 async def create_contract(data: ContractIn, user: dict = Depends(get_current_user)):
-    # Check: 1 room should only have 1 active contract
-    existing = await db.contracts.find_one({"room_id": data.room_id, "status": "active"})
+    # Contract history is preserved. An old record may still have status="active"
+    # even though its end_date is in the past, so only overlapping date ranges
+    # are allowed to block a new contract.
+    try:
+        start = datetime.strptime(data.start_date, "%Y-%m-%d").date()
+        end = datetime.strptime(data.end_date, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Ngày bắt đầu/kết thúc hợp đồng không hợp lệ")
+    if end < start:
+        raise HTTPException(400, "Ngày kết thúc phải bằng hoặc sau ngày bắt đầu")
+
+    existing = await db.contracts.find_one(
+        {
+            "room_id": data.room_id,
+            "status": "active",
+            "start_date": {"$lte": data.end_date},
+            "end_date": {"$gte": data.start_date},
+        },
+        {"_id": 0},
+    )
     if existing:
-        raise HTTPException(400, "Phòng này đã có hợp đồng còn hiệu lực. Hãy kết thúc hợp đồng cũ trước.")
+        raise HTTPException(
+            400,
+            f"Khoảng thời gian hợp đồng bị trùng với {existing.get('contract_code') or 'hợp đồng hiện có'} "
+            f"({existing.get('start_date')} → {existing.get('end_date')}).",
+        )
     code = data.contract_code or f"HD-{int(datetime.now().timestamp())}"
     room = await db.rooms.find_one({"id": data.room_id}, {"_id": 0})
     if not room:
