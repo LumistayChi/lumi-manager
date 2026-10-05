@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, fmtVND } from "../lib/api";
-import { Plus, Zap, Filter, Pencil } from "lucide-react";
+import { Plus, Zap, Filter, Pencil, Trash2, ShieldCheck } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../components/ui/dialog";
+import { useAuth } from "../context/AuthContext";
+import { currentVietnamMonth, getMeterWriteAccess, getPreferredManagerBillingMonth, isMeterAdmin } from "../lib/meterPermissions";
 
 export default function MeterReadings() {
+  const { user } = useAuth();
+  const isAdmin = isMeterAdmin(user);
   const [list, setList] = useState([]);
   const [rooms, setRooms] = useState([]);
   const [props, setProps] = useState([]);
@@ -17,7 +21,7 @@ export default function MeterReadings() {
   const [editId, setEditId] = useState(null);
   const [editForm, setEditForm] = useState(null);
   const [form, setForm] = useState({
-    room_id: "", billing_month: new Date().toISOString().slice(0, 7),
+    room_id: "", billing_month: currentVietnamMonth(),
     previous_reading: 0, current_reading: 0,
   });
 
@@ -44,8 +48,10 @@ export default function MeterReadings() {
   };
 
   const onRoomChange = (rid) => {
-    const prev = getSuggestedPrevious(rid, form.billing_month);
-    setForm((f) => ({ ...f, room_id: rid, previous_reading: prev }));
+    const room = roomMap[rid];
+    const billingMonth = isAdmin ? form.billing_month : getPreferredManagerBillingMonth(room);
+    const prev = getSuggestedPrevious(rid, billingMonth);
+    setForm((f) => ({ ...f, room_id: rid, billing_month: billingMonth, previous_reading: prev }));
   };
 
   const onMonthChange = (billingMonth) => {
@@ -53,9 +59,13 @@ export default function MeterReadings() {
     setForm((f) => ({ ...f, billing_month: billingMonth, previous_reading: prev }));
   };
 
+  const selectedRoom = roomMap[form.room_id];
+  const createAccess = getMeterWriteAccess(user, selectedRoom, form.billing_month);
+
   const submit = async () => {
     try {
       if (!form.room_id) return toast.error("Chọn phòng");
+      if (!createAccess.allowed) return toast.error("Ngoài thời gian quản lý được phép ghi chỉ số điện");
       await api.post(`/rooms/${form.room_id}/meter-readings`, form);
       toast.success("Đã ghi chỉ số điện");
       setOpen(false); load();
@@ -63,6 +73,11 @@ export default function MeterReadings() {
   };
 
   const openEdit = (meter) => {
+    const room = roomMap[meter.room_id];
+    const access = getMeterWriteAccess(user, room, meter.billing_month);
+    if (!access.allowed) {
+      return toast.error(`Bạn không được sửa kỳ ${meter.billing_month} ngoài cửa sổ ghi chỉ số`);
+    }
     setEditId(meter.id);
     setEditForm({
       room_id: meter.room_id,
@@ -86,8 +101,20 @@ export default function MeterReadings() {
     } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
   };
 
+  const deleteMeter = async (meter) => {
+    if (!isAdmin) return;
+    const room = roomMap[meter.room_id];
+    if (!window.confirm(`Xoá chỉ số điện ${meter.billing_month} của ${room?.room_name || "phòng này"}?\n\nHóa đơn đã phát hành (nếu có) sẽ không tự bị xoá.`)) return;
+    try {
+      await api.delete(`/meter-readings/${meter.id}`);
+      toast.success("Đã xoá chỉ số điện");
+      load();
+    } catch (e) { toast.error(e.response?.data?.detail || "Không thể xoá chỉ số điện"); }
+  };
+
   const consumed = Math.max(0, form.current_reading - form.previous_reading);
   const unit = roomMap[form.room_id]?.electricity_price_per_kwh || 3500;
+  const selectableRooms = isAdmin ? rooms : rooms.filter((r) => r.status === "occupied");
 
   return (
     <div className="space-y-6" data-testid="meter-readings-page">
@@ -104,10 +131,20 @@ export default function MeterReadings() {
               <div><Label>Phòng</Label>
                 <select className="w-full h-10 rounded-md border border-slate-200 px-3 bg-white text-sm" value={form.room_id} onChange={(e) => onRoomChange(e.target.value)} data-testid="meter-room">
                   <option value="">— Chọn —</option>
-                  {rooms.filter((r) => r.status === "occupied").map((r) => <option key={r.id} value={r.id}>{propMap[r.property_id]} · {r.room_name}</option>)}
+                  {selectableRooms.map((r) => <option key={r.id} value={r.id}>{propMap[r.property_id]} · {r.room_name}</option>)}
                 </select>
               </div>
-              <div><Label>Tháng</Label><Input type="month" value={form.billing_month} onChange={(e) => onMonthChange(e.target.value)} /></div>
+              <div>
+                <Label>Tháng</Label>
+                <Input type="month" value={form.billing_month} onChange={(e) => onMonthChange(e.target.value)} disabled={!isAdmin} />
+                {!isAdmin && selectedRoom && (
+                  <p className={`text-[11px] mt-1 ${createAccess.allowed ? "text-emerald-700" : "text-rose-600"}`}>
+                    {createAccess.allowed
+                      ? `Quản lý được ghi kỳ này từ ${createAccess.windowStart} đến ${createAccess.windowEnd} (ngày xuất HĐ ${createAccess.issueDate}).`
+                      : `Hiện ngoài cửa sổ ±3 ngày quanh ngày xuất HĐ của phòng. Quản lý chưa thể ghi kỳ này.`}
+                  </p>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <Label>Chỉ số đầu kỳ</Label>
@@ -122,9 +159,18 @@ export default function MeterReadings() {
                 <div className="pt-1 border-t border-blue-200">Thành tiền: <b className="font-mono-tabular text-blue-700 text-base">{fmtVND(consumed * unit)}</b></div>
               </div>
             </div>
-            <DialogFooter><Button data-testid="meter-submit" onClick={submit} className="bg-blue-600 hover:bg-blue-700">Lưu</Button></DialogFooter>
+            <DialogFooter><Button data-testid="meter-submit" onClick={submit} disabled={!form.room_id || !createAccess.allowed} className="bg-blue-600 hover:bg-blue-700">Lưu</Button></DialogFooter>
           </DialogContent>
         </Dialog>
+      </div>
+
+      <div className={`rounded-xl border p-4 text-sm ${isAdmin ? "bg-blue-50 border-blue-100 text-blue-800" : "bg-amber-50 border-amber-200 text-amber-800"}`}>
+        <div className="font-semibold flex items-center gap-2"><ShieldCheck className="h-4 w-4" />{isAdmin ? "Quyền Admin / Chủ nhà" : "Quyền Quản lý"}</div>
+        <div className="mt-1">
+          {isAdmin
+            ? "Được ghi và sửa chỉ số cho tất cả các phòng ở mọi tháng; được xoá bản ghi chỉ số điện."
+            : "Chỉ được ghi/sửa đúng kỳ hóa đơn trong khoảng 3 ngày trước đến 3 ngày sau ngày xuất hóa đơn của từng phòng. Không có quyền xoá."}
+        </div>
       </div>
 
       <div className="bg-white rounded-xl border border-slate-200 p-3 flex gap-3 items-center">
@@ -147,6 +193,7 @@ export default function MeterReadings() {
             <tbody>
               {filtered.map((m) => {
                 const r = roomMap[m.room_id];
+                const access = getMeterWriteAccess(user, r, m.billing_month);
                 return (
                   <tr key={m.id} className="border-t border-slate-100 hover:bg-slate-50">
                     <td className="px-4 py-3 font-semibold">{r?.room_name || "—"}</td>
@@ -157,7 +204,12 @@ export default function MeterReadings() {
                     <td className="px-4 py-3 text-right font-mono-tabular font-bold"><Zap className="h-3 w-3 inline text-amber-500" /> {m.consumed_kwh} kWh</td>
                     <td className="px-4 py-3 text-right font-mono-tabular text-xs">{fmtVND(m.unit_price)}</td>
                     <td className="px-4 py-3 text-right font-mono-tabular font-bold text-blue-700">{fmtVND(m.amount)}</td>
-                    <td className="px-4 py-3 text-right"><Button variant="outline" size="sm" onClick={() => openEdit(m)}><Pencil className="h-3.5 w-3.5 mr-1" />Sửa</Button></td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex gap-2">
+                        <Button variant="outline" size="sm" onClick={() => openEdit(m)} disabled={!access.allowed}><Pencil className="h-3.5 w-3.5 mr-1" />Sửa</Button>
+                        {isAdmin && <Button variant="outline" size="sm" className="text-rose-600 hover:text-rose-700 hover:bg-rose-50" onClick={() => deleteMeter(m)}><Trash2 className="h-3.5 w-3.5 mr-1" />Xoá</Button>}
+                      </div>
+                    </td>
                   </tr>
                 );
               })}

@@ -11,13 +11,15 @@ import { MetersTab } from "./RoomDetail/MetersTab";
 import { PromosTab } from "./RoomDetail/PromosTab";
 import { RenewContractDialog } from "./RoomDetail/RenewContractDialog";
 import { ContractFeesDialog } from "./Contracts/ContractFeesDialog";
+import { useAuth } from "../context/AuthContext";
+import { currentVietnamMonth, getMeterWriteAccess, getPreferredManagerBillingMonth, isMeterAdmin } from "../lib/meterPermissions";
 
 const emptyTenant = {
   full_name: "", phone: "", identity_number: "", birth_date: "",
   permanent_address: "", move_in_date: new Date().toISOString().slice(0, 10),
   status: "staying",
 };
-const emptyMeter = { billing_month: new Date().toISOString().slice(0, 7), previous_reading: 0, current_reading: 0 };
+const emptyMeter = { billing_month: currentVietnamMonth(), previous_reading: 0, current_reading: 0 };
 const emptyContract = {
   contract_code: "", start_date: new Date().toISOString().slice(0, 10),
   end_date: "", deposit_amount: 0, rent_price: 0, invoice_issue_day: 1, extra_fees: [], note: "", tenant_ids: [],
@@ -29,6 +31,8 @@ const emptyPromo = {
 
 export default function RoomDetail() {
   const { rid } = useParams();
+  const { user } = useAuth();
+  const isAdmin = isMeterAdmin(user);
   const [room, setRoom] = useState(null);
   const [tenants, setTenants] = useState([]);
   const [meters, setMeters] = useState([]);
@@ -62,17 +66,17 @@ export default function RoomDetail() {
     setMeters(m.data);
     setContracts(c.data);
     setPromos(pr.data);
-    const currentMonth = new Date().toISOString().slice(0, 7);
+    const preferredMonth = isAdmin ? currentVietnamMonth() : getPreferredManagerBillingMonth(room);
     const priorMeters = m.data
-      .filter((x) => x.billing_month < currentMonth)
+      .filter((x) => x.billing_month < preferredMonth)
       .sort((a, b) => b.billing_month.localeCompare(a.billing_month));
     setMeterForm((f) => ({
       ...f,
-      billing_month: currentMonth,
+      billing_month: preferredMonth,
       previous_reading: priorMeters[0]?.current_reading ?? 0,
     }));
     if (room) setContractForm((f) => ({ ...f, rent_price: room.rent_price, deposit_amount: room.rent_price, invoice_issue_day: room.invoice_issue_day || 1 }));
-  }, [rid]);
+  }, [rid, isAdmin]);
   useEffect(() => { load(); }, [load]);
 
   const openAddTenant = () => { setTenantForm(emptyTenant); setTenantEditId(null); setTenantOpen(true); };
@@ -112,10 +116,21 @@ export default function RoomDetail() {
 
   const addMeter = async () => {
     try {
+      const access = getMeterWriteAccess(user, room, meterForm.billing_month);
+      if (!access.allowed) return toast.error("Ngoài thời gian được phép ghi chỉ số điện");
       await api.post(`/rooms/${rid}/meter-readings`, { ...meterForm, room_id: rid });
       toast.success("Đã ghi chỉ số điện");
       setMeterOpen(false); setMeterForm(emptyMeter); load();
     } catch (e) { toast.error(e.response?.data?.detail || "Lỗi"); }
+  };
+  const deleteMeter = async (meter) => {
+    if (!isAdmin) return;
+    if (!window.confirm(`Xoá chỉ số điện tháng ${meter.billing_month}?\n\nHóa đơn đã phát hành (nếu có) sẽ không tự bị xoá.`)) return;
+    try {
+      await api.delete(`/meter-readings/${meter.id}`);
+      toast.success("Đã xoá chỉ số điện");
+      load();
+    } catch (e) { toast.error(e.response?.data?.detail || "Không thể xoá chỉ số điện"); }
   };
   const addContract = async () => {
     try {
@@ -168,8 +183,9 @@ export default function RoomDetail() {
   const activeContract = contracts.find((c) =>
     c.display_status === "active" || c.display_status === "expiring_soon"
   );
-  const nowMonth = new Date().toISOString().slice(0, 7);
-  const hasReadingThisMonth = meters.some((m) => m.billing_month === nowMonth);
+  const nowMonth = currentVietnamMonth();
+  const hasReadingThisMonth = meters.some((m) => m.billing_month === meterForm.billing_month);
+  const meterWriteAccess = getMeterWriteAccess(user, room, meterForm.billing_month);
   const waterPreview = activeTenants.length * room.water_price_per_person;
 
   return (
@@ -223,6 +239,7 @@ export default function RoomDetail() {
             meterOpen={meterOpen} setMeterOpen={setMeterOpen}
             meterForm={meterForm} setMeterForm={setMeterForm} addMeter={addMeter}
             onMeterMonthChange={onMeterMonthChange}
+            user={user} isAdmin={isAdmin} meterWriteAccess={meterWriteAccess} deleteMeter={deleteMeter}
           />
         </TabsContent>
       </Tabs>
