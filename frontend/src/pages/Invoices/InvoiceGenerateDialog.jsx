@@ -35,6 +35,7 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
               <div className="flex justify-between"><span>Tiền điện ({preview.electricity_consumed_kwh} kWh × {fmtVND(preview.electricity_unit_price)})</span><b className="font-mono-tabular">{fmtVND(preview.electricity_amount)}</b></div>
               <div className="flex justify-between"><span>Tiền nước (<b data-testid="preview-tenants">{preview.tenants_count} người</b> × {fmtVND(preview.water_price_per_person)})</span><b className="font-mono-tabular text-cyan-700">{fmtVND(preview.water_amount)}</b></div>
               <div className="flex justify-between"><span>Phí dịch vụ</span><b className="font-mono-tabular">{fmtVND(preview.service_amount)}</b></div>
+              {preview.contract_extra_fees?.length > 0 && (<div className="pt-1 mt-1 border-t border-amber-200 space-y-1"><div className="text-[11px] uppercase tracking-wider text-amber-800 font-semibold">Phí ngoài theo hợp đồng</div>{preview.contract_extra_fees.map((f) => <div key={f.id || f.name} className="flex justify-between text-xs"><span>+ {f.name} <span className="text-slate-400">({f.start_date} → {f.end_date})</span></span><b className="font-mono-tabular text-amber-700">+{fmtVND(f.amount)}</b></div>)}</div>)}
               {preview.applied_promotions?.length > 0 && (
                 <div className="pt-1 mt-1 border-t border-blue-200 space-y-1">
                   <div className="text-[11px] uppercase tracking-wider text-blue-900 font-semibold">Khuyến mãi tự động</div>

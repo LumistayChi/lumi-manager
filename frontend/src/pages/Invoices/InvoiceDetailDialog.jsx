@@ -76,6 +76,7 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
               <div className="flex justify-between"><span>Tiền điện ({viewInv.electricity_consumed_kwh} kWh)</span><span className="font-mono-tabular">{fmtVND(viewInv.electricity_amount)}</span></div>
               <div className="flex justify-between"><span>Tiền nước ({viewInv.tenants_count} người)</span><span className="font-mono-tabular">{fmtVND(viewInv.water_amount)}</span></div>
               <div className="flex justify-between"><span>Phí dịch vụ</span><span className="font-mono-tabular">{fmtVND(viewInv.service_amount)}</span></div>
+              {viewInv.contract_extra_fees?.map((f) => <div key={f.id || f.name} className="flex justify-between text-amber-800"><span>{f.name} <span className="text-xs text-slate-400">(phí HĐ)</span></span><span className="font-mono-tabular">{fmtVND(f.amount)}</span></div>)}
               {viewInv.extra_amount > 0 && <div className="flex justify-between"><span>Phụ phí</span><span className="font-mono-tabular">{fmtVND(viewInv.extra_amount)}</span></div>}
               {viewInv.discount_amount > 0 && <div className="flex justify-between"><span>Giảm trừ</span><span className="font-mono-tabular text-rose-600">-{fmtVND(viewInv.discount_amount)}</span></div>}
               {viewInv.previous_debt_amount > 0 && <div className="flex justify-between font-semibold text-rose-700"><span>Nợ kỳ trước</span><span className="font-mono-tabular">+{fmtVND(viewInv.previous_debt_amount)}</span></div>}

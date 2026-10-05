@@ -13,7 +13,7 @@ export function InvoiceTable({ filtered, roomMap, propMap, STATUS, setViewInv, s
             <th className="text-left px-4 py-3">Phòng</th><th className="text-left px-4 py-3">Tháng</th>
             <th className="text-left px-4 py-3">Phát hành</th><th className="text-left px-4 py-3">Hạn thu</th>
             <th className="text-right px-4 py-3">Thuê</th><th className="text-right px-4 py-3">Điện</th>
-            <th className="text-right px-4 py-3">Nước</th><th className="text-right px-4 py-3">DV</th>
+            <th className="text-right px-4 py-3">Nước</th><th className="text-right px-4 py-3">DV</th><th className="text-right px-4 py-3">Phí HĐ</th>
             <th className="text-right px-4 py-3">Tổng</th><th className="text-right px-4 py-3">Đã thu</th><th className="text-right px-4 py-3">Còn nợ</th>
             <th className="text-left px-4 py-3">Trạng thái</th><th className="text-right px-4 py-3">Thao tác</th>
           </tr></thead>
@@ -36,6 +36,7 @@ export function InvoiceTable({ filtered, roomMap, propMap, STATUS, setViewInv, s
                   <td className="px-4 py-3 text-right font-mono-tabular text-xs">{fmtVND(i.electricity_amount)}</td>
                   <td className="px-4 py-3 text-right font-mono-tabular text-xs">{fmtVND(i.water_amount)}</td>
                   <td className="px-4 py-3 text-right font-mono-tabular text-xs">{fmtVND(i.service_amount)}</td>
+                  <td className="px-4 py-3 text-right font-mono-tabular text-xs text-amber-700">{fmtVND(i.contract_extra_amount)}</td>
                   <td className="px-4 py-3 text-right font-mono-tabular font-bold text-blue-700">{fmtVND(i.total_amount)}</td>
                   <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-emerald-700">{fmtVND(paid)}</td>
                   <td className={`px-4 py-3 text-right font-mono-tabular font-bold ${outstanding > 0.01 ? "text-rose-700" : "text-emerald-700"}`}>{fmtVND(outstanding)}</td>
@@ -60,7 +61,7 @@ export function InvoiceTable({ filtered, roomMap, propMap, STATUS, setViewInv, s
                 </tr>
               );
             })}
-            {filtered.length === 0 && <tr><td colSpan={13} className="text-center py-12 text-slate-400">Chưa có hoá đơn</td></tr>}
+            {filtered.length === 0 && <tr><td colSpan={14} className="text-center py-12 text-slate-400">Chưa có hoá đơn</td></tr>}
           </tbody>
         </table>
       </div>
