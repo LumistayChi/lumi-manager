@@ -1902,18 +1902,22 @@ def _month_diff(m1: str, m2: str) -> int:
 
 
 def _contract_for_month_loaded(contracts_by_room: dict, room_id: str, billing_month: str) -> Optional[dict]:
-    """Resolve a room contract for a month from already-loaded data (no DB round trips)."""
+    """Resolve an *active* room contract for a billing month from loaded data.
+
+    Invoice-issue reminders are operational reminders for the current tenancy.
+    Historical contracts (expired, terminated/cancelled) must never keep creating
+    missing-invoice alerts after the tenancy has ended. Payment/debt alerts are
+    handled separately from issued invoices and therefore remain visible.
+    """
     first, last = _month_bounds(billing_month)
     for contract in contracts_by_room.get(room_id, []):
+        if contract.get("status", "active") != "active":
+            continue
         start = contract.get("start_date") or "9999-12-31"
         end = contract.get("end_date") or "0000-01-01"
         if start > last or end < first:
             continue
-        effective_end = end
-        if contract.get("status") == "terminated" and contract.get("terminated_at"):
-            effective_end = min(effective_end, contract["terminated_at"][:10])
-        if effective_end >= first:
-            return contract
+        return contract
     return None
 
 
@@ -1950,38 +1954,57 @@ async def get_alerts(user: dict = Depends(get_current_user)):
     current_month = today_date.strftime("%Y-%m")
     candidate_months = [current_month, _previous_billing_month(current_month)]
 
-    # Load the core dashboard datasets concurrently. This is intentionally broad
-    # and then resolved in memory; for LUMI's portfolio this is much faster than
-    # hundreds of network round-trips to MongoDB Atlas.
-    props, rooms, contracts, tenants, issue_invoices, collection_invoices = await asyncio.gather(
-        db.properties.find({}, {"_id": 0}).to_list(2000),
-        db.rooms.find({}, {"_id": 0}).to_list(5000),
+    # Load only the fields required by the dashboard. In particular, invoice-issue
+    # reminders use only contracts that are still active *today*. Expired or
+    # terminated/cancelled contracts are history and are intentionally excluded.
+    today_iso = today_date.isoformat()
+    current_month_last = _month_bounds(current_month)[1]
+    props, rooms, contracts, issue_invoices, collection_invoices = await asyncio.gather(
+        db.properties.find(
+            {}, {"_id": 0, "id": 1, "name": 1, "status": 1}
+        ).to_list(2000),
+        db.rooms.find(
+            {}, {"_id": 0, "id": 1, "property_id": 1, "room_name": 1, "status": 1, "invoice_issue_day": 1}
+        ).to_list(5000),
         db.contracts.find(
-            {"status": {"$in": ["active", "terminated"]}}, {"_id": 0}
+            {
+                "status": "active",
+                "end_date": {"$gte": today_iso},
+                "start_date": {"$lte": current_month_last},
+            },
+            {
+                "_id": 0, "id": 1, "contract_code": 1, "room_id": 1,
+                "tenant_ids": 1, "start_date": 1, "end_date": 1,
+                "status": 1, "invoice_issue_day": 1, "created_at": 1,
+            },
         ).to_list(10000),
-        db.tenants.find({}, {"_id": 0, "id": 1, "full_name": 1}).to_list(10000),
         db.invoices.find(
             {
                 "billing_month": {"$in": candidate_months},
                 "status": {"$in": ["draft", "issued", "paid", "overdue"]},
             },
-            {"_id": 0},
+            {"_id": 0, "id": 1, "room_id": 1, "billing_month": 1, "status": 1},
         ).to_list(10000),
         db.invoices.find(
             {
                 "status": {"$in": ["issued", "overdue"]},
                 "$or": [
-                    {"due_date": {"$lte": today_date.isoformat()}},
+                    {"due_date": {"$lte": today_iso}},
                     {"due_date": {"$in": [None, ""]}},
                 ],
             },
-            {"_id": 0},
+            {
+                "_id": 0, "id": 1, "room_id": 1, "property_id": 1,
+                "billing_month": 1, "status": 1, "due_date": 1, "issued_at": 1,
+                "scheduled_issue_date": 1, "total_amount": 1, "amount_paid": 1,
+                "outstanding_amount": 1, "previous_debt_amount": 1,
+                "current_charges_amount": 1, "debt_carried_to_invoice_id": 1,
+            },
         ).to_list(10000),
     )
 
     prop_by_id = {p.get("id"): p for p in props}
     room_by_id = {r.get("id"): r for r in rooms}
-    tenant_by_id = {t.get("id"): t for t in tenants}
     contracts_by_room = {}
     for contract in contracts:
         contracts_by_room.setdefault(contract.get("room_id"), []).append(contract)
@@ -1992,20 +2015,17 @@ async def get_alerts(user: dict = Depends(get_current_user)):
         )
 
     # ---------------- Contract expiry alerts ----------------
+    # Contract records above are already restricted to active, non-expired terms.
     expiring = []
+    expiring_tenant_ids = set()
     for contract in contracts:
-        if contract.get("status") != "active":
-            continue
         c2 = await compute_contract_status(dict(contract))
         if c2.get("display_status") != "expiring_soon":
             continue
         room = room_by_id.get(contract.get("room_id"))
         prop = prop_by_id.get((room or {}).get("property_id"))
-        tenant_names = [
-            tenant_by_id[tid].get("full_name")
-            for tid in contract.get("tenant_ids", [])
-            if tid in tenant_by_id
-        ]
+        tenant_ids = list(contract.get("tenant_ids") or [])
+        expiring_tenant_ids.update(tenant_ids)
         expiring.append({
             "contract_id": contract.get("id"),
             "contract_code": contract.get("contract_code"),
@@ -2014,8 +2034,22 @@ async def get_alerts(user: dict = Depends(get_current_user)):
             "room_id": (room or {}).get("id"),
             "room_name": (room or {}).get("room_name", "—"),
             "property_name": (prop or {}).get("name", ""),
-            "tenant_names": tenant_names,
+            "tenant_ids": tenant_ids,
         })
+
+    tenant_by_id = {}
+    if expiring_tenant_ids:
+        tenant_docs = await db.tenants.find(
+            {"id": {"$in": list(expiring_tenant_ids)}},
+            {"_id": 0, "id": 1, "full_name": 1},
+        ).to_list(len(expiring_tenant_ids))
+        tenant_by_id = {t.get("id"): t for t in tenant_docs}
+    for item in expiring:
+        item["tenant_names"] = [
+            tenant_by_id[tid].get("full_name")
+            for tid in item.pop("tenant_ids", [])
+            if tid in tenant_by_id
+        ]
     expiring.sort(key=lambda x: x.get("days_remaining") if x.get("days_remaining") is not None else 999)
 
     # ---------------- Invoice issue alerts ----------------
@@ -2192,8 +2226,19 @@ async def dashboard(user: dict = Depends(get_current_user)):
         db.rooms.count_documents({"status": "occupied"}),
         db.rooms.count_documents({"status": "available"}),
         db.rooms.count_documents({"status": "maintenance"}),
-        db.contracts.find({"status": "active"}, {"_id": 0}).to_list(5000),
-        db.invoices.find({"status": {"$ne": "cancelled"}}, {"_id": 0}).to_list(10000),
+        db.contracts.find(
+            {"status": "active", "end_date": {"$gte": today().isoformat()}},
+            {"_id": 0, "id": 1, "status": 1, "end_date": 1},
+        ).to_list(5000),
+        db.invoices.find(
+            {"status": {"$ne": "cancelled"}},
+            {
+                "_id": 0, "id": 1, "status": 1, "billing_month": 1,
+                "total_amount": 1, "amount_paid": 1, "outstanding_amount": 1,
+                "previous_debt_amount": 1, "current_charges_amount": 1,
+                "debt_carried_to_invoice_id": 1,
+            },
+        ).to_list(10000),
         db.tenants.count_documents({"status": "staying"}),
     )
 
@@ -2611,12 +2656,25 @@ async def seed_data():
     logger.info("Seed v2 completed.")
 
 async def ensure_query_indexes():
-    """Indexes used by dashboard, invoice pagination, finance and receivables."""
+    """Create query indexes once per index layout version.
+
+    Calling create_index for every collection on every Render cold start adds
+    avoidable Atlas round-trips. A small marker lets normal cold starts skip the
+    work while a future index-layout change can simply bump INDEX_LAYOUT_VERSION.
+    """
+    INDEX_LAYOUT_VERSION = "2026-10-05-contract-alerts-perf-v2"
+    marker = await db.meta.find_one(
+        {"key": "query_indexes_version"}, {"_id": 0, "value": 1}
+    )
+    if marker and marker.get("value") == INDEX_LAYOUT_VERSION:
+        return
+
     await asyncio.gather(
         db.rooms.create_index([("id", 1)]),
         db.rooms.create_index([("property_id", 1), ("status", 1)]),
         db.properties.create_index([("id", 1)]),
         db.contracts.create_index([("room_id", 1), ("status", 1), ("start_date", -1), ("end_date", 1)]),
+        db.contracts.create_index([("status", 1), ("end_date", 1), ("start_date", 1)]),
         db.contracts.create_index([("property_id", 1), ("status", 1), ("end_date", 1), ("created_at", -1)]),
         db.invoices.create_index([("room_id", 1), ("billing_month", 1), ("status", 1)]),
         db.invoices.create_index([("property_id", 1), ("billing_month", -1), ("status", 1), ("created_at", -1)]),
@@ -2628,6 +2686,12 @@ async def ensure_query_indexes():
         db.property_expenses.create_index([("property_id", 1), ("billing_month", -1), ("category", 1)]),
         db.payment_overrides.create_index([("property_id", 1), ("billing_month", -1)]),
         db.tenants.create_index([("id", 1)]),
+        db.tenants.create_index([("room_id", 1), ("status", 1)]),
+    )
+    await db.meta.update_one(
+        {"key": "query_indexes_version"},
+        {"$set": {"value": INDEX_LAYOUT_VERSION, "updated_at": now_iso()}},
+        upsert=True,
     )
 
 
