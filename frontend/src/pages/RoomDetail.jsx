@@ -160,7 +160,12 @@ export default function RoomDetail() {
   if (!room) return <div className="text-slate-500">Đang tải...</div>;
 
   const activeTenants = tenants.filter((t) => t.status === "staying");
-  const activeContract = contracts.find((c) => c.status === "active");
+  // Backend keeps old contracts for history. display_status is the effective
+  // state derived from end_date, so an expired legacy status="active" record
+  // must not disable the New Contract button.
+  const activeContract = contracts.find((c) =>
+    c.display_status === "active" || c.display_status === "expiring_soon"
+  );
   const nowMonth = new Date().toISOString().slice(0, 7);
   const hasReadingThisMonth = meters.some((m) => m.billing_month === nowMonth);
   const waterPreview = activeTenants.length * room.water_price_per_person;

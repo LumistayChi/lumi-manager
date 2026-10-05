@@ -32,7 +32,16 @@ export default function Contracts() {
 
   const roomMap = useMemo(() => Object.fromEntries(rooms.map((r) => [r.id, r])), [rooms]);
   const tenantMap = useMemo(() => Object.fromEntries(tenants.map((t) => [t.id, t])), [tenants]);
-  const availRooms = useMemo(() => rooms.filter((r) => r.status !== "occupied" && r.status !== "inactive"), [rooms]);
+  const availRooms = useMemo(() => {
+    const blockedRoomIds = new Set(
+      list
+        .filter((c) => c.display_status === "active" || c.display_status === "expiring_soon")
+        .map((c) => c.room_id)
+    );
+    // A room may still be marked occupied because the tenant remains in place
+    // after the old contract expires. That must not prevent a replacement contract.
+    return rooms.filter((r) => r.status !== "inactive" && !blockedRoomIds.has(r.id));
+  }, [rooms, list]);
 
   const onRoomChange = (rid) => {
     const r = roomMap[rid];
