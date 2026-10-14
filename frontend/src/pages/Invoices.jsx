@@ -26,7 +26,7 @@ export default function Invoices() {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({
     room_id: "", billing_month: new Date().toISOString().slice(0, 7),
-    extra_amount: 0, discount_amount: 0, note: "",
+    extra_amount: 0, discount_amount: 0, due_date: "", note: "",
   });
   const [preview, setPreview] = useState(null);
   const [filterMonth, setFilterMonth] = useState("all");
@@ -86,7 +86,12 @@ export default function Invoices() {
       api.get("/invoices-preview", { params: {
         room_id: form.room_id, billing_month: form.billing_month,
         extra_amount: form.extra_amount || 0, discount_amount: form.discount_amount || 0,
-      }}).then(({ data }) => setPreview(data)).catch(() => setPreview(null));
+      }}).then(({ data }) => {
+        setPreview(data);
+        // Fill the room/contract default once. The user can then override it
+        // before the draft is created and the chosen value is preserved.
+        setForm((prev) => prev.due_date ? prev : { ...prev, due_date: data.default_due_date || "" });
+      }).catch(() => setPreview(null));
     }, 150);
     return () => clearTimeout(t);
   }, [form.room_id, form.billing_month, form.extra_amount, form.discount_amount]);
