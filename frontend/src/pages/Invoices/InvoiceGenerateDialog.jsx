@@ -13,12 +13,23 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
         <DialogHeader><DialogTitle>Tạo hoá đơn tự động</DialogTitle></DialogHeader>
         <div className="space-y-3">
           <div><Label>Phòng</Label>
-            <select className="w-full h-10 rounded-md border border-slate-200 px-3 bg-white text-sm" value={form.room_id} onChange={(e) => setForm({ ...form, room_id: e.target.value })} data-testid="invoice-room">
+            <select className="w-full h-10 rounded-md border border-slate-200 px-3 bg-white text-sm" value={form.room_id} onChange={(e) => setForm({ ...form, room_id: e.target.value, due_date: "" })} data-testid="invoice-room">
               <option value="">— Chọn —</option>
               {rooms.filter((r) => r.status === "occupied").map((r) => <option key={r.id} value={r.id}>{propMap[r.property_id]?.name} · {r.room_name}</option>)}
             </select>
           </div>
-          <div><Label>Tháng</Label><Input type="month" value={form.billing_month} onChange={(e) => setForm({ ...form, billing_month: e.target.value })} /></div>
+          <div><Label>Tháng</Label><Input type="month" value={form.billing_month} onChange={(e) => setForm({ ...form, billing_month: e.target.value, due_date: "" })} /></div>
+          <div>
+            <Label>Hạn thanh toán</Label>
+            <Input
+              type="date"
+              value={form.due_date || ""}
+              min={preview?.scheduled_issue_date || undefined}
+              onChange={(e) => setForm({ ...form, due_date: e.target.value })}
+              data-testid="invoice-due-date"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">Mặc định = ngày xuất hoá đơn của phòng + 5 ngày. Bạn có thể đổi riêng cho phòng/kỳ này trước khi tạo và phát hành hoá đơn.</p>
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div><Label>Phụ phí khác (₫)</Label><Input type="number" value={form.extra_amount} onChange={(e) => setForm({ ...form, extra_amount: +e.target.value })} /></div>
             <div><Label>Giảm trừ (₫)</Label><Input type="number" value={form.discount_amount} onChange={(e) => setForm({ ...form, discount_amount: +e.target.value })} /></div>
@@ -29,7 +40,7 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
             <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-1.5 text-sm" data-testid="invoice-preview">
               <div className="font-semibold text-blue-900 text-xs uppercase tracking-wider mb-1">Dự kiến tính tự động</div>
               <div className="rounded-lg bg-white/80 border border-blue-100 px-2 py-1.5 mb-2 text-xs text-slate-600">
-                Lịch phòng: xuất <b>{preview.scheduled_issue_date}</b> · hạn mặc định <b>{preview.default_due_date}</b>
+                Lịch phòng: xuất <b>{preview.scheduled_issue_date}</b> · hạn thanh toán <b className="text-blue-700">{form.due_date || preview.default_due_date}</b>
               </div>
               <div className="flex justify-between"><span>Tiền thuê</span><b className="font-mono-tabular">{fmtVND(preview.room_rent)}</b></div>
               <div className="flex justify-between"><span>Tiền điện ({preview.electricity_consumed_kwh} kWh × {fmtVND(preview.electricity_unit_price)})</span><b className="font-mono-tabular">{fmtVND(preview.electricity_amount)}</b></div>

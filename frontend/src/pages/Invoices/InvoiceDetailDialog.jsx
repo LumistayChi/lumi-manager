@@ -51,7 +51,7 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
             <div className="flex justify-between"><span className="text-slate-500">Tháng</span><b className="font-mono-tabular">{viewInv.billing_month}</b></div>
             <div className="flex justify-between"><span className="text-slate-500">Lịch xuất của phòng</span><b className="font-mono-tabular">{viewInv.scheduled_issue_date || "—"}</b></div>
             <div className="flex justify-between"><span className="text-slate-500">Ngày phát hành thực tế</span><b className="font-mono-tabular">{viewInv.issued_at?.slice(0, 10) || "Chưa phát hành"}</b></div>
-            {(viewInv.status === "issued" || viewInv.status === "overdue" || viewInv.status === "paid") && (
+            {(viewInv.status === "draft" || viewInv.status === "issued" || viewInv.status === "overdue" || viewInv.status === "paid") && (
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <Label>Ngày tới hạn thu tiền</Label>
                 <div className="flex gap-2 mt-1">
@@ -68,7 +68,7 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
                     </Button>
                   )}
                 </div>
-                <p className="text-[11px] text-slate-500 mt-1">Mặc định = lịch xuất hoá đơn của phòng/kỳ hợp đồng + 5 ngày; vẫn có thể điều chỉnh riêng cho hoá đơn này.</p>
+                <p className="text-[11px] text-slate-500 mt-1">Có thể điều chỉnh ngay khi hoá đơn còn ở trạng thái Nháp; khi phát hành, hệ thống giữ nguyên hạn thanh toán bạn đã chọn.</p>
               </div>
             )}
             <div className="border-t border-slate-100 pt-2 space-y-1">
