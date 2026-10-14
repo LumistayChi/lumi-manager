@@ -9,12 +9,17 @@ import asyncio
 import uuid
 import jwt
 import bcrypt
+import base64
+import json
+import io
+import urllib.request
+import urllib.error
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 import calendar
 from typing import List, Optional, Literal
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Form
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -208,6 +213,7 @@ class MeterReadingIn(BaseModel):
     previous_reading: float
     current_reading: float
     unit_price: Optional[float] = None  # fallback to room price if None
+    reading_date: Optional[str] = None  # YYYY-MM-DD; batch AI defaults to Vietnam business date
 
 # Invoice
 class InvoiceGenerateIn(BaseModel):
@@ -215,6 +221,9 @@ class InvoiceGenerateIn(BaseModel):
     billing_month: str
     extra_amount: float = 0
     discount_amount: float = 0
+    # Optional per-invoice payment deadline selected before the draft is created.
+    # When omitted, the room/contract default (scheduled issue date + 5 days) is used.
+    due_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     note: Optional[str] = ""
 
 class InvoiceStatusIn(BaseModel):
@@ -889,6 +898,255 @@ async def _enforce_meter_write_access(user: dict, room: dict, billing_month: str
         "window_end": window_end.isoformat(),
     }
 
+
+
+def _parse_lumi_meter_qr(payload: str) -> Optional[dict]:
+    """Parse a non-secret LUMI room QR payload.
+
+    Format: LUMI|V1|P:<property_id>|R:<room_id>
+    Only internal IDs are encoded; no tenant/customer data is included.
+    """
+    if not payload or not payload.startswith("LUMI|V1|"):
+        return None
+    parts = {}
+    for piece in payload.split("|")[2:]:
+        if ":" in piece:
+            key, value = piece.split(":", 1)
+            parts[key] = value
+    if not parts.get("P") or not parts.get("R"):
+        return None
+    return {"property_id": parts["P"], "room_id": parts["R"]}
+
+
+def _extract_openai_output_text(response_json: dict) -> str:
+    # Raw Responses API JSON does not need the SDK convenience `output_text`.
+    if isinstance(response_json.get("output_text"), str):
+        return response_json["output_text"]
+    chunks = []
+    for item in response_json.get("output", []) or []:
+        if item.get("type") != "message":
+            continue
+        for content in item.get("content", []) or []:
+            if content.get("type") == "output_text" and isinstance(content.get("text"), str):
+                chunks.append(content["text"])
+    return "".join(chunks)
+
+
+def _call_openai_meter_vision(image_bytes: bytes, mime_type: str, expected_qr: str = "") -> dict:
+    """Read one meter image without persisting it. Runs in a worker thread."""
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY chưa được cấu hình trên Render")
+
+    model = os.environ.get("OPENAI_METER_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{mime_type};base64,{b64}"
+    qr_instruction = (
+        f"The browser already decoded this exact LUMI QR payload: {expected_qr}. Return it unchanged. "
+        if expected_qr else
+        "Also read the LUMI room QR code visible next to the meter. It starts with 'LUMI|V1|'. "
+        "If no readable LUMI QR is visible, return an empty qr_payload. "
+    )
+    prompt = (
+        "You are reading an electricity meter photo for a rental-management system. "
+        "Read ONLY the cumulative electricity consumption value displayed by the meter. "
+        "Do not confuse it with serial numbers, voltage, current, frequency, barcode digits, QR contents, or labels. "
+        "Mechanical meters may have differently colored decimal wheels; preserve the displayed numeric value. "
+        + qr_instruction +
+        "If the electricity reading is not clearly readable, set success=false and reading=-1. "
+        "confidence must be between 0 and 1. Keep warning short. Return only the requested structured data."
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "success": {"type": "boolean"},
+            "reading": {"type": "number"},
+            "reading_text": {"type": "string"},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "qr_payload": {"type": "string"},
+            "meter_type": {"type": "string", "enum": ["digital", "mechanical", "unknown"]},
+            "warning": {"type": "string"},
+        },
+        "required": ["success", "reading", "reading_text", "confidence", "qr_payload", "meter_type", "warning"],
+        "additionalProperties": False,
+    }
+    body = {
+        "model": model,
+        "reasoning": {"effort": "none"},
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": prompt},
+                {"type": "input_image", "image_url": data_url, "detail": "high"},
+            ],
+        }],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "lumi_meter_scan",
+                "strict": True,
+                "schema": schema,
+            }
+        },
+        "max_output_tokens": 250,
+    }
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/responses",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            response_json = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:1200]
+        logger.error("OpenAI meter scan HTTP %s: %s", exc.code, detail)
+        raise RuntimeError(f"OpenAI API trả lỗi {exc.code}") from exc
+    except Exception as exc:
+        logger.exception("OpenAI meter scan failed")
+        raise RuntimeError("Không thể kết nối dịch vụ AI đọc công tơ") from exc
+
+    output_text = _extract_openai_output_text(response_json)
+    if not output_text:
+        raise RuntimeError("AI không trả về kết quả đọc công tơ")
+    try:
+        return json.loads(output_text)
+    except json.JSONDecodeError as exc:
+        logger.error("Invalid meter scan JSON: %s", output_text[:1000])
+        raise RuntimeError("Kết quả AI không đúng định dạng") from exc
+
+
+@api.get("/meter-qr/{rid}.png")
+async def meter_qr_png(rid: str, user: dict = Depends(get_current_user)):
+    """Generate a room QR on demand. The image is not stored anywhere."""
+    room = await db.rooms.find_one({"id": rid}, {"_id": 0})
+    if not room:
+        raise HTTPException(404, "Không tìm thấy phòng")
+    try:
+        import qrcode
+    except ImportError as exc:
+        raise HTTPException(500, "Thiếu thư viện tạo QR trên máy chủ") from exc
+    payload = f"LUMI|V1|P:{room['property_id']}|R:{room['id']}"
+    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=3)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    buffer.seek(0)
+    safe_room = "".join(c if c.isalnum() or c in "-_" else "_" for c in room.get("room_name", "room"))
+    return StreamingResponse(
+        buffer,
+        media_type="image/png",
+        headers={"Content-Disposition": f'inline; filename="LUMI-{safe_room}-meter-qr.png"', "Cache-Control": "private, max-age=3600"},
+    )
+
+
+@api.post("/meter-readings/ai-read")
+async def ai_read_meter(
+    image: UploadFile = File(...),
+    billing_month: str = Form(...),
+    reading_date: Optional[str] = Form(None),
+    qr_payload: Optional[str] = Form(None),
+    user: dict = Depends(get_current_user),
+):
+    """Read one uploaded meter photo in memory and discard the bytes after the request.
+
+    The browser tries to decode the room QR locally first. If it cannot, the vision
+    model also reads the QR. No uploaded image or base64 representation is persisted.
+    """
+    if not billing_month or len(billing_month) != 7 or billing_month[4] != "-":
+        raise HTTPException(400, "Kỳ điện không hợp lệ")
+    mime = (image.content_type or "").lower()
+    if mime not in {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"}:
+        raise HTTPException(400, "Chỉ hỗ trợ ảnh JPEG, PNG, WEBP hoặc GIF")
+    image_bytes = await image.read()
+    if not image_bytes:
+        raise HTTPException(400, "Ảnh rỗng")
+    if len(image_bytes) > 8 * 1024 * 1024:
+        raise HTTPException(413, "Ảnh sau nén vượt quá 8 MB")
+
+    local_qr = _parse_lumi_meter_qr(qr_payload or "")
+    room = None
+    if local_qr:
+        room = await db.rooms.find_one({"id": local_qr["room_id"]}, {"_id": 0})
+        if not room or room.get("property_id") != local_qr["property_id"]:
+            raise HTTPException(400, "Mã QR phòng không hợp lệ hoặc không còn tồn tại")
+        await _enforce_meter_write_access(user, room, billing_month)
+
+    try:
+        ai_result = await asyncio.to_thread(_call_openai_meter_vision, image_bytes, mime, qr_payload or "")
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    finally:
+        # Explicitly drop the request bytes; the application never writes them to storage.
+        image_bytes = b""
+
+    effective_qr = qr_payload or ai_result.get("qr_payload", "")
+    qr_info = _parse_lumi_meter_qr(effective_qr)
+    if not qr_info:
+        raise HTTPException(422, "Không đọc được QR LUMI trong ảnh. Hãy chụp để QR và màn hình công tơ cùng rõ nét.")
+    if room is None:
+        room = await db.rooms.find_one({"id": qr_info["room_id"]}, {"_id": 0})
+        if not room or room.get("property_id") != qr_info["property_id"]:
+            raise HTTPException(400, "QR nhận diện không khớp với phòng đang có trên hệ thống")
+        await _enforce_meter_write_access(user, room, billing_month)
+    elif room.get("id") != qr_info["room_id"] or room.get("property_id") != qr_info["property_id"]:
+        raise HTTPException(400, "QR do AI đọc không khớp với QR trình duyệt đã nhận diện")
+
+    property_doc, existing, prior_rows = await asyncio.gather(
+        db.properties.find_one({"id": room["property_id"]}, {"_id": 0, "name": 1}),
+        db.meter_readings.find_one({"room_id": room["id"], "billing_month": billing_month}, {"_id": 0}),
+        db.meter_readings.find(
+            {"room_id": room["id"], "billing_month": {"$lt": billing_month}},
+            {"_id": 0, "billing_month": 1, "current_reading": 1, "consumed_kwh": 1},
+        ).sort("billing_month", -1).to_list(4),
+    )
+    previous = float(prior_rows[0].get("current_reading", 0)) if prior_rows else 0.0
+    reading = float(ai_result.get("reading", -1))
+    confidence = float(ai_result.get("confidence", 0) or 0)
+    warnings = []
+    ai_warning = (ai_result.get("warning") or "").strip()
+    if ai_warning:
+        warnings.append(ai_warning)
+    if not ai_result.get("success") or reading < 0:
+        warnings.append("AI chưa đọc chắc chắn được chỉ số. Vui lòng nhập tay hoặc chụp lại.")
+    if reading >= 0 and reading < previous:
+        warnings.append("Chỉ số AI đọc nhỏ hơn chỉ số cuối kỳ trước.")
+    if confidence < 0.85:
+        warnings.append("Độ tin cậy thấp hơn 85%; nên kiểm tra lại ảnh.")
+    consumed = reading - previous if reading >= previous else None
+    history_consumptions = [float(x.get("consumed_kwh") or 0) for x in prior_rows if float(x.get("consumed_kwh") or 0) > 0]
+    avg_recent = sum(history_consumptions[:3]) / len(history_consumptions[:3]) if history_consumptions[:3] else 0
+    if consumed is not None and avg_recent > 0 and consumed > avg_recent * 3:
+        warnings.append(f"Mức tiêu thụ {consumed:g} kWh lớn hơn 3 lần trung bình gần đây ({avg_recent:.0f} kWh).")
+    if existing:
+        warnings.append("Phòng này đã có chỉ số điện cho kỳ đã chọn.")
+
+    return {
+        "room_id": room["id"],
+        "room_name": room.get("room_name", ""),
+        "property_id": room.get("property_id"),
+        "property_name": (property_doc or {}).get("name", ""),
+        "billing_month": billing_month,
+        "reading_date": reading_date or today().isoformat(),
+        "previous_reading": previous,
+        "current_reading": reading if reading >= 0 else None,
+        "consumed_kwh": consumed,
+        "confidence": confidence,
+        "meter_type": ai_result.get("meter_type", "unknown"),
+        "reading_text": ai_result.get("reading_text", ""),
+        "qr_payload": effective_qr,
+        "qr_source": "browser" if qr_payload else "ai",
+        "existing": bool(existing),
+        "warnings": warnings,
+        "can_save": bool(ai_result.get("success") and reading >= previous and not existing),
+    }
+
 # ------------------- Meter Readings -------------------
 @api.get("/rooms/{rid}/meter-readings")
 async def list_meter_readings(rid: str, user: dict = Depends(get_current_user)):
@@ -920,6 +1178,7 @@ async def create_meter_reading(rid: str, data: MeterReadingIn, user: dict = Depe
     doc = {
         "id": new_id(), "created_at": now_iso(), "room_id": rid,
         "billing_month": data.billing_month,
+        "reading_date": data.reading_date or today().isoformat(),
         "previous_reading": data.previous_reading,
         "current_reading": data.current_reading,
         "consumed_kwh": consumed,
@@ -955,7 +1214,7 @@ async def update_meter_reading(mid: str, data: MeterReadingIn, user: dict = Depe
     unit = data.unit_price if data.unit_price is not None else room.get("electricity_price_per_kwh", 3500)
     consumed = data.current_reading - data.previous_reading
     patch = {
-        **data.model_dump(),
+        **data.model_dump(exclude_none=True),
         "consumed_kwh": consumed,
         "unit_price": unit,
         "amount": consumed * unit,
@@ -1331,6 +1590,17 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     current_charges = max(0.0, subtotal + contract_extra_amount + final_extra - final_disc)
     total = current_charges + previous_debt
     schedule = _invoice_schedule_from_loaded(room, contract, data.billing_month)
+    # Freeze the payment deadline on the draft so the user can review/print it
+    # before issuance. Issuing the invoice will preserve this chosen date.
+    due_date = data.due_date or schedule["default_due_date"]
+    try:
+        due = datetime.strptime(due_date, "%Y-%m-%d").date()
+        scheduled_issue = datetime.strptime(schedule["scheduled_issue_date"], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Hạn thanh toán không hợp lệ")
+    if due < scheduled_issue:
+        raise HTTPException(400, "Hạn thanh toán không thể trước ngày xuất hoá đơn dự kiến")
+
     doc = {
         "id": new_id(), "created_at": now_iso(), "room_id": data.room_id, "property_id": room.get("property_id"),
         "contract_id": contract["id"] if contract else None, "billing_month": data.billing_month,
@@ -1345,7 +1615,7 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
         "previous_debt_amount": previous_debt,
         "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
         "total_amount": total, "amount_paid": 0.0, "outstanding_amount": total, "payment_history": [],
-        "status": "draft", "note": data.note, "issued_at": None, "due_date": None, "paid_at": None,
+        "status": "draft", "note": data.note, "issued_at": None, "due_date": due_date, "paid_at": None,
         "debt_carried_to_invoice_id": None, "debt_carried_amount": 0.0,
     }
     await db.invoices.insert_one(doc); return _invoice_response(doc)
@@ -1481,6 +1751,13 @@ async def update_invoice_due_date(iid: str, data: InvoiceDueDateIn, user: dict =
         issued_date = datetime.fromisoformat(issued_at.replace("Z", "+00:00")).date()
         if due < issued_date:
             raise HTTPException(400, "Hạn thu không thể trước ngày phát hành")
+    elif inv.get("scheduled_issue_date"):
+        try:
+            scheduled_issue = datetime.strptime(inv["scheduled_issue_date"], "%Y-%m-%d").date()
+            if due < scheduled_issue:
+                raise HTTPException(400, "Hạn thu không thể trước ngày xuất hoá đơn dự kiến")
+        except ValueError:
+            pass
     status = inv.get("status")
     outstanding = _invoice_outstanding(inv)
     if outstanding > 0.01 and status in ("issued", "overdue"):
