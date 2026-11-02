@@ -484,7 +484,25 @@ async def webhook(request: Request):
         data = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(400, "JSON không hợp lệ") from exc
-    if not isinstance(data, dict) or not _verify_signature(raw, data, request.headers.get("X-ZEvent-Signature", "")):
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Webhook JSON phải là object")
+    # Zalo's URL-check request may be a connectivity probe rather than an OA
+    # event. A request with no event_name cannot trigger any chatbot action,
+    # therefore acknowledge it without touching MongoDB or OpenAI.
+    # Actual OA events MUST still carry a valid X-ZEvent-Signature.
+    if not str(data.get("event_name") or "").strip():
+        log.info("Zalo webhook connectivity probe: acknowledged with no event processing")
+        return {"ok": True, "ignored": "no_event"}
+    signature = request.headers.get("X-ZEvent-Signature", "")
+    if not _verify_signature(raw, data, signature):
+        # Log configuration/shape indicators only, never secrets or event bodies.
+        log.warning(
+            "Zalo webhook signature rejected: header_present=%s, "
+            "secret_configured=%s, app_id_matches=%s, timestamp_present=%s",
+            bool(signature), bool(_cfg("ZALO_OA_SECRET_KEY")),
+            str(data.get("app_id") or "") == _cfg("ZALO_APP_ID"),
+            bool(data.get("timestamp")),
+        )
         raise HTTPException(401, "X-ZEvent-Signature không hợp lệ")
     oa_id = str(data.get("oa_id") or (data.get("recipient") or {}).get("id") or "")
     if oa_id != _cfg("ZALO_OA_ID"):
