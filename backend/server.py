@@ -7,6 +7,7 @@ import os
 import logging
 import asyncio
 import uuid
+import secrets
 import jwt
 import bcrypt
 import base64
@@ -24,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import UpdateOne
+from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel, Field, EmailStr
 
 # ------------------- DB -------------------
@@ -129,6 +131,19 @@ class RegisterIn(BaseModel):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+
+class NewOwnerIn(BaseModel):
+    email: EmailStr
+    name: str = Field(min_length=2, max_length=100)
+
+
+class CreateTwoOwnersIn(BaseModel):
+    owners: List[NewOwnerIn] = Field(min_length=2, max_length=2)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=12, max_length=128)
 
 # Property
 class PropertyIn(BaseModel):
@@ -439,6 +454,22 @@ async def login(data: LoginIn, response: Response):
     set_auth_cookies(response, token)
     user.pop("_id", None); user.pop("password_hash", None)
     return {"user": user, "token": token}
+
+@api.post("/auth/change-password")
+async def change_password(data: ChangePasswordIn, user: dict = Depends(get_current_user)):
+    existing = await db.users.find_one({"id": user["id"]})
+    if not existing or not verify_password(data.current_password, existing.get("password_hash", "")):
+        raise HTTPException(403, "Mật khẩu hiện tại không chính xác")
+    if verify_password(data.new_password, existing["password_hash"]):
+        raise HTTPException(400, "Mật khẩu mới phải khác mật khẩu hiện tại")
+    result = await db.users.update_one(
+        {"id": user["id"], "password_hash": existing["password_hash"]},
+        {"$set": {"password_hash": hash_password(data.new_password), "password_changed_at": now_iso()}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Mật khẩu đã được đổi từ phiên khác. Vui lòng thử lại")
+    return {"ok": True}
+
 
 @api.post("/auth/logout")
 async def logout(response: Response):
@@ -2160,6 +2191,39 @@ async def delete_promotion(pid: str, user: dict = Depends(get_current_user)):
 async def list_users(user: dict = Depends(require_owner)):
     return await db.users.find({}, {"_id": 0, "password_hash": 0}).to_list(500)
 
+@api.post("/users/owners/create-two", tags=["User Administration"])
+async def create_two_owner_accounts(data: CreateTwoOwnersIn, user: dict = Depends(require_owner)):
+    """Provision exactly two independent Owner users. Credentials returned only once.
+
+    This does not enable public registration and does not overwrite existing accounts.
+    POST body: {"owners":[{"name":"...","email":"..."}, {"name":"...","email":"..."}]}
+    """
+    emails = [item.email.strip().lower() for item in data.owners]
+    if len(set(emails)) != 2:
+        raise HTTPException(400, "Hai tài khoản phải có email khác nhau")
+    existing = await db.users.find({"email": {"$in": emails}}, {"email": 1, "_id": 0}).to_list(2)
+    if existing:
+        raise HTTPException(409, "Email đã được sử dụng. Không ghi đè tài khoản hiện có")
+    created_at = now_iso()
+    credentials = []
+    docs = []
+    for item, email in zip(data.owners, emails):
+        password = secrets.token_urlsafe(18)
+        account_id = new_id()
+        docs.append({"id": account_id, "email": email, "name": item.name.strip(),
+                     "role": "owner", "password_hash": hash_password(password),
+                     "created_at": created_at})
+        credentials.append({"id": account_id, "email": email, "name": item.name.strip(),
+                            "role": "owner", "temporary_password": password})
+    try:
+        await db.users.insert_many(docs, ordered=True)
+    except DuplicateKeyError as exc:
+        raise HTTPException(409, "Có email vừa được tạo bởi yêu cầu khác; hãy kiểm tra GET /api/users") from exc
+    # Never log credentials, never include them in any subsequent GET endpoint.
+    return {"created": 2, "accounts": credentials,
+            "notice": "Sao chép mật khẩu ngay; chỉ hiển thị một lần. Đổi mật khẩu qua POST /api/auth/change-password."}
+
+
 @api.put("/users/{uid}/role")
 async def update_role(uid: str, body: dict, user: dict = Depends(require_owner)):
     role = body.get("role")
@@ -2728,6 +2792,34 @@ async def seed_users():
             )
 
 
+async def seed_extra_owners():
+    """Optionally provision exactly two additional owners from Render secrets.
+
+    Secrets are used only when creating a new account. Never silently reset an
+    existing password or promote another account during startup.
+    """
+    for slot in (2, 3):
+        prefix = f"LUMI_OWNER_{slot}_"
+        email = os.environ.get(prefix + "EMAIL", "").strip().lower()
+        password = os.environ.get(prefix + "PASSWORD", "")
+        name = os.environ.get(prefix + "NAME", f"LUMI Owner {slot}").strip()
+        if not email and not password:
+            continue
+        if not email or "@" not in email or len(password) < 12:
+            logger.error("Invalid extra owner configuration for slot %s: require email and password of 12+ chars", slot)
+            continue
+        if await db.users.find_one({"email": email}):
+            # Deliberately do not modify password or role of an existing user.
+            continue
+        try:
+            await db.users.insert_one({"id": new_id(), "email": email, "name": name,
+                "role": "owner", "password_hash": hash_password(password),
+                "created_at": now_iso()})
+            logger.info("Provisioned additional owner slot %s", slot)
+        except DuplicateKeyError:
+            pass
+
+
 async def migrate_schema_if_needed():
     """Record schema version without destructive production migrations.
 
@@ -2984,6 +3076,7 @@ async def backfill_invoice_property_ids():
 
 async def seed_data():
     await seed_users()
+    await seed_extra_owners()
     await migrate_schema_if_needed()
     await backfill_property_payment_fields()
 

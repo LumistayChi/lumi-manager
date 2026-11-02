@@ -84,7 +84,8 @@ async def _reply(oa_id, user_id, text, send, get_token):
     try:
         token = await get_token(oa_id)
         message = str(text)[:1900]
-        await asyncio.to_thread(send, token, user_id, message)
+        import zalo_integration
+        await zalo_integration.send_reply_once(token, user_id, message, send_func=send)
     finally:
         # Report only timing, never access tokens or message contents.
         import zalo_integration

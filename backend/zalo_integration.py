@@ -5,6 +5,7 @@ invoice or payment write operations are exposed to the chatbot.
 """
 
 import asyncio
+import contextvars
 import base64
 import hashlib
 import hmac
@@ -41,6 +42,38 @@ _worker = None
 _maintenance_worker = None
 _internal_reminder_worker = None
 _refresh_lock = asyncio.Lock()
+# Each inbound event has independent, privacy-safe latency counters.
+_perf_context = contextvars.ContextVar("zalo_event_performance", default=None)
+# Durable outbound idempotency: one send *attempt* per verified inbound event.
+# This is separate from request deduplication at the webhook.
+_event_context = contextvars.ContextVar("zalo_inbound_event_id", default=None)
+
+
+class OutboundAlreadyAttempted(RuntimeError):
+    """Never retry automatically: an earlier send may have reached Zalo."""
+
+
+_inflight_tasks = set()
+_chat_locks = {}
+_active_chats = set()
+_worker_wake = asyncio.Event()
+
+
+def record_perf(metric: str, amount_ms: int):
+    """Accumulate counters only; never record message text or user identifiers."""
+    if metric not in {"openai_ms", "openai_calls", "zalo_send_ms"}:
+        return
+    perf = _perf_context.get()
+    if perf is not None:
+        perf[metric] = perf.get(metric, 0) + max(0, int(amount_ms))
+
+
+def _worker_parallelism():
+    # Limit to avoid excessive MongoDB/OpenAI/Zalo concurrent requests.
+    try:
+        return min(5, max(1, int(os.environ.get("ZALO_WORKER_CONCURRENCY", "3"))))
+    except ValueError:
+        return 3
 
 
 def _cfg(name: str, *, required=False) -> str:
@@ -232,17 +265,63 @@ def _ask_ai(messages: list, available_rooms: list) -> str:
     return answer[:1900]
 
 
+def _zalo_appsecret_proof(access_token: str) -> str:
+    """Zalo outgoing HMAC proof; preserve the earlier fix for provider error -242."""
+    secret = _cfg("ZALO_SECRET_KEY", required=True)
+    return hmac.new(secret.encode("utf-8"), access_token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _send_message(access_token: str, user_id: str, message: str) -> dict:
+    proof = _zalo_appsecret_proof(access_token)
     result = _http_json(SEND_URL, {
         "recipient": {"user_id": user_id},
         "message": {"text": message[:2000]},
-    }, {"access_token": access_token, "Content-Type": "application/json"}, timeout=20)
+    }, {"access_token": access_token, "appsecret_proof": proof,
+        "Content-Type": "application/json"}, timeout=20)
     if result.get("error") not in (None, 0, "0"):
         code = str(result.get("error"))[:20]
         # Error codes are safe to log. Do not record provider message or user text.
         log.warning("Zalo outbound send rejected: error_code=%s", code)
         raise RuntimeError(f"Zalo từ chối gửi tin (mã {code})")
     return result
+
+
+async def send_reply_once(access_token: str, user_id: str, message: str, send_func=None) -> dict:
+    """At-most-once outbound request per inbound webhook event, across workers.
+
+    A durable MongoDB claim is written BEFORE the provider network call. In a
+    timeout or crash there is no reliable way to know if Zalo accepted the
+    message, so never automatically resend an attempted response. This trades
+    occasional missing replies for prevention of duplicate responses.
+    Unrelated proactive reminders have their own dedupe mechanism.
+    """
+    send_func = send_func or _send_message
+    event_id = _event_context.get()
+    if event_id is None:
+        return await asyncio.to_thread(send_func, access_token, user_id, message)
+    now = _utc()
+    claim = await _db.zalo_events.update_one(
+        {"_id": event_id, "outbound_attempted_at": {"$exists": False}},
+        {"$set": {"outbound_attempted_at": now, "outbound_status": "attempting",
+                  "outbound_updated_at": now}},
+    )
+    if claim.modified_count != 1:
+        raise OutboundAlreadyAttempted("Phản hồi đã từng được gửi/thử gửi; không gửi lại")
+    try:
+        response = await asyncio.to_thread(send_func, access_token, user_id, message)
+    except Exception:
+        # An error here may be a timeout AFTER Zalo accepted the message.
+        # 'uncertain' is intentional; never auto-retry such an event.
+        await _db.zalo_events.update_one(
+            {"_id": event_id},
+            {"$set": {"outbound_status": "uncertain", "outbound_updated_at": _utc()}},
+        )
+        raise
+    await _db.zalo_events.update_one(
+        {"_id": event_id},
+        {"$set": {"outbound_status": "sent", "outbound_updated_at": _utc()}},
+    )
+    return response
 
 
 def _handoff_needed(text: str) -> bool:
@@ -297,7 +376,7 @@ async def _process_event(event: dict):
                   "Nội dung cần nhân viên trực tiếp kiểm tra. "
                   "Nếu có nguy hiểm tức thời, vui lòng giữ an toàn và liên hệ số khẩn cấp phù hợp. "
                   "Nhân viên sẽ kiểm tra khi tiếp nhận hội thoại.")
-        await asyncio.to_thread(_send_message, token, user_id, answer)
+        await send_reply_once(token, user_id, answer)
         await _db.zalo_messages.insert_one({
             "chat_id": chat_id, "role": "assistant", "text": answer, "created_at": _utc(),
         })
@@ -319,7 +398,7 @@ async def _process_event(event: dict):
     if not setting.get("ai_enabled", False) or latest.get("mode") == "human":
         return "skipped"
     token = await _access_token(oa_id)
-    await asyncio.to_thread(_send_message, token, user_id, answer)
+    await send_reply_once(token, user_id, answer)
     await _db.zalo_messages.insert_one({
         "chat_id": chat_id, "role": "assistant", "text": answer, "created_at": _utc(),
     })
@@ -334,34 +413,64 @@ def _safe_failure(exc: Exception) -> str:
     return type(exc).__name__
 
 
-async def _run_worker():
-    """Mongo-backed event queue; short ACK, retried pending jobs after restart."""
-    while True:
+async def _process_claimed_event(event: dict, semaphore: asyncio.Semaphore):
+    """Release capacity even if cancelled while waiting on a chat lock."""
+    try:
+        await _process_claimed_event_inlock(event)
+    finally:
+        _active_chats.discard((str(event.get("oa_id")), str(event.get("user_id"))))
+        semaphore.release()
+        _worker_wake.set()  # A queued next message for this same chat may now run.
+
+
+async def _process_claimed_event_inlock(event: dict):
+    """Serialize same-chat events; independent chats execute concurrently."""
+    chat_id = f"{event.get('oa_id')}:{event.get('user_id')}"
+    lock = _chat_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        started = _utc()
+        created = event.get("created_at")
+        if created and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        perf = {
+            "queue_wait_ms": max(0, round((started - created).total_seconds() * 1000)) if created else None,
+            "openai_calls": 0, "openai_ms": 0, "zalo_send_ms": 0,
+        }
+        token = _perf_context.set(perf)
+        event_token = _event_context.set(event["_id"])
         try:
-            now = _utc()
-            event = await _db.zalo_events.find_one_and_update(
-                {"$or": [
-                    {"status": "queued", "$or": [
-                        {"retry_at": {"$exists": False}}, {"retry_at": {"$lte": now}}
-                    ]},
-                    {"status": "processing", "lease_until": {"$lte": now}},
-                ]},
-                {"$set": {"status": "processing", "lease_until": now + timedelta(minutes=3), "updated_at": now},
-                 "$inc": {"attempts": 1}},
-                sort=[("created_at", 1)], return_document=ReturnDocument.AFTER,
-            )
-            if not event:
-                await asyncio.sleep(2)
-                continue
             try:
                 result = await _process_event(event)
+                perf["process_ms"] = round((_utc() - started).total_seconds() * 1000)
                 await _db.zalo_events.update_one(
-                    {"_id": event["_id"]}, {"$set": {"status": result, "updated_at": _utc()},
-                                             "$unset": {"lease_until": "", "retry_at": ""}},
+                    {"_id": event["_id"]},
+                    {"$set": {"status": result, "updated_at": _utc(), "performance": perf},
+                     "$unset": {"lease_until": "", "retry_at": "", "last_error": ""}},
                 )
+                log.info("Zalo event complete: status=%s queue_ms=%s process_ms=%s openai_calls=%s openai_ms=%s",
+                         result, perf["queue_wait_ms"], perf["process_ms"], perf["openai_calls"], perf["openai_ms"])
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 failure = _safe_failure(exc)
                 log.warning("Zalo message processing failed: reason=%s", failure)
+                # If an outbound attempt happened, automatic retry could send
+                # the *same* answer again. This includes failures saving chat
+                # history after Zalo accepted the reply. Mark final instead.
+                outbound = await _db.zalo_events.find_one(
+                    {"_id": event["_id"]}, {"outbound_status": 1, "outbound_attempted_at": 1}
+                ) or {}
+                if outbound.get("outbound_attempted_at") is not None:
+                    final_status = ("internal_replied" if outbound.get("outbound_status") == "sent"
+                                    else "needs_attention")
+                    perf["process_ms"] = round((_utc() - started).total_seconds() * 1000)
+                    await _db.zalo_events.update_one(
+                        {"_id": event["_id"]},
+                        {"$set": {"status": final_status, "updated_at": _utc(),
+                                  "last_error": failure, "performance": perf},
+                         "$unset": {"lease_until": "", "retry_at": ""}},
+                    )
+                    return
                 attempts = event.get("attempts", 1)
                 if attempts >= 3:
                     update = {"status": "needs_attention", "updated_at": _utc()}
@@ -369,14 +478,66 @@ async def _run_worker():
                     update = {"status": "queued", "retry_at": _utc() + timedelta(seconds=30 * attempts),
                               "updated_at": _utc()}
                 update["last_error"] = failure
+                perf["process_ms"] = round((_utc() - started).total_seconds() * 1000)
+                update["performance"] = perf
                 await _db.zalo_events.update_one(
                     {"_id": event["_id"]}, {"$set": update, "$unset": {"lease_until": ""}},
                 )
+        finally:
+            _event_context.reset(event_token)
+            _perf_context.reset(token)
+
+
+async def _run_worker():
+    """Bounded concurrent Mongo queue with strict ordering per conversation."""
+    semaphore = asyncio.Semaphore(_worker_parallelism())
+    while True:
+        # Clear BEFORE querying Mongo to avoid losing an event that arrives
+        # between an empty query and the wait. Periodic timeout catches
+        # retries and events inserted by other service instances.
+        _worker_wake.clear()
+        await semaphore.acquire()
+        try:
+            now = _utc()
+            selection = {"$or": [
+                {"status": "queued", "$or": [
+                    {"retry_at": {"$exists": False}}, {"retry_at": {"$lte": now}}
+                ]},
+                {"status": "processing", "lease_until": {"$lte": now}},
+            ]}
+            # Do NOT lease a later message from a conversation whose earlier
+            # message is still running: this prevents lease expiry while waiting
+            # for the per-chat lock and preserves ĐỒNG Ý / HỦY order.
+            if _active_chats:
+                selection = {"$and": [selection, {"$nor": [
+                    {"oa_id": oa, "user_id": user} for oa, user in _active_chats
+                ]}]}
+            event = await _db.zalo_events.find_one_and_update(
+                selection,
+                {"$set": {"status": "processing", "lease_until": now + timedelta(minutes=3), "updated_at": now},
+                 "$inc": {"attempts": 1}},
+                sort=[("created_at", 1)], return_document=ReturnDocument.AFTER,
+            )
+            if not event:
+                semaphore.release()
+                # Local webhook wakes immediately; 2s fallback covers other
+                # instances/retries without polling MongoDB 2.5 times/second.
+                try:
+                    await asyncio.wait_for(_worker_wake.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            _active_chats.add((str(event.get("oa_id")), str(event.get("user_id"))))
+            task = asyncio.create_task(_process_claimed_event(event, semaphore), name="zalo-event")
+            _inflight_tasks.add(task)
+            task.add_done_callback(_inflight_tasks.discard)
         except asyncio.CancelledError:
+            semaphore.release()
             raise
         except Exception:
+            semaphore.release()
             log.exception("Zalo worker database error")
-            await asyncio.sleep(5)
+            await asyncio.sleep(3)
 
 
 async def _maintain_token():
@@ -422,6 +583,15 @@ async def stop_worker():
                 await task
             except asyncio.CancelledError:
                 pass
+    # In-flight events remain leased for a later retry if shutdown interrupts them.
+    tasks = list(_inflight_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _inflight_tasks.clear()
+    _chat_locks.clear()
+    _active_chats.clear()
     _worker = None
     _maintenance_worker = None
     _internal_reminder_worker = None
@@ -627,7 +797,15 @@ async def webhook(request: Request):
     if not text:
         return {"ok": True, "ignored": True}
     message_id = str((data.get("message") or {}).get("msg_id") or "")
-    event_id = hashlib.sha256(f"{oa_id}:{sender}:{message_id or raw.hex()}".encode()).hexdigest()
+    if message_id:
+        fingerprint = f"msg:{message_id}"
+    else:
+        event_ts = str(data.get("timestamp") or (data.get("message") or {}).get("timestamp") or "")
+        # Fallback to canonical JSON if timestamp isn't present; never dedupe
+        # by text alone, since employees may intentionally repeat questions.
+        fingerprint = (f"time:{event_ts}:text:{text}" if event_ts
+                       else json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    event_id = hashlib.sha256(f"{oa_id}:{sender}:{fingerprint}".encode()).hexdigest()
     result = await _db.zalo_events.update_one({"_id": event_id}, {"$setOnInsert": {
         "oa_id": oa_id, "user_id": sender, "text": text,
         "created_at": _utc(), "status": "queued", "attempts": 0,
@@ -643,6 +821,7 @@ async def webhook(request: Request):
         await _db.zalo_messages.insert_one({
             "chat_id": chat_id, "role": "user", "text": text, "created_at": _utc(),
         })
+        _worker_wake.set()
     return {"ok": True}
 
 
@@ -695,7 +874,8 @@ async def _diagnostics():
               for status in status_values}
     recent = await _db.zalo_events.find({"oa_id": oa_id},
         {"_id": 0, "status": 1, "attempts": 1, "created_at": 1, "updated_at": 1,
-         "user_id": 1, "last_error": 1}).sort("created_at", -1).limit(12).to_list(12)
+         "user_id": 1, "last_error": 1, "performance": 1,
+         "outbound_status": 1, "outbound_attempted_at": 1}).sort("created_at", -1).limit(12).to_list(12)
     for event in recent:
         user_id = str(event.pop("user_id", ""))
         event["user_last4"] = user_id[-4:] if user_id else ""
