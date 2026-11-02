@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { LayoutDashboard, Building2, Users, FileText, Zap, Receipt, Bell, Settings, LogOut, Menu, WalletCards } from "lucide-react";
+import { LayoutDashboard, Building2, Users, FileText, Zap, Receipt, Bell, Settings, LogOut, Menu, WalletCards, BookOpen } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { Button } from "../components/ui/button";
 import { LumiLogo } from "../components/LumiLogo";
@@ -15,6 +15,7 @@ const NAV = [
   { to: "/app/invoices", label: "Hoá đơn", icon: Receipt },
   { to: "/app/finance", label: "Chi phí & Lợi nhuận", icon: WalletCards },
   { to: "/app/notifications", label: "Thông báo", icon: Bell },
+  { to: "/app/knowledge", label: "Kiến thức AI", icon: BookOpen, ownerOnly: true },
   { to: "/app/settings", label: "Cài đặt", icon: Settings },
 ];
 
@@ -35,7 +36,7 @@ export default function DashboardLayout() {
         </div>
       </div>
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        {NAV.map((item) => (
+        {NAV.filter((item) => !item.ownerOnly || user?.role === "owner").map((item) => (
           <NavLink key={item.to} to={item.to} end={item.end} onClick={() => setOpen(false)}
             data-testid={`nav-${item.to.split("/").pop() || "dashboard"}`}
             className={({ isActive }) =>
