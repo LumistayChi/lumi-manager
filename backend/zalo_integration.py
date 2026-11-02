@@ -27,6 +27,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from pymongo import ReturnDocument
 import zalo_internal
+import zalo_group_memory
 
 log = logging.getLogger("lumi.zalo")
 router = APIRouter(prefix="/zalo", tags=["Zalo OA"])
@@ -601,6 +602,7 @@ async def _maintain_token():
 async def start_worker():
     global _worker, _maintenance_worker, _internal_reminder_worker
     await zalo_internal.setup_indexes()
+    await zalo_group_memory.setup_indexes(_db)
     await _db.zalo_oauth_states.create_index("expires_at", expireAfterSeconds=0)
     await _db.zalo_events.create_index([("status", 1), ("created_at", 1)])
     await _db.zalo_events.create_index("created_at", expireAfterSeconds=30 * 86400)
@@ -646,6 +648,7 @@ def initialize(db, owner_dependency):
     _db = db
     _owner_dep = owner_dependency
     zalo_internal.initialize(db, router, owner_dependency)
+    zalo_group_memory.initialize(db, router, owner_dependency)
     # Use secured dependencies added at registration time, not on public OAuth callback.
     router.add_api_route("/status", _status, methods=["GET"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/connect", _connect, methods=["POST"], dependencies=[Depends(owner_dependency)])
@@ -755,7 +758,7 @@ async def _gmf_groups():
     oa_id = _cfg("ZALO_OA_ID", required=True)
     records = await _db.zalo_gmf_groups.find(
         {"oa_id": oa_id}, {"_id": 0, "oa_id": 1, "group_id": 1,
-                             "enabled": 1, "last_seen": 1}
+                             "enabled": 1, "last_seen": 1, "learning_enabled": 1, "learning_notice_confirmed": 1}
     ).sort("last_seen", -1).limit(100).to_list(100)
     return {"group_feature_enabled": _cfg("ZALO_GMF_ENABLED").lower() == "true",
             "groups": records}
@@ -767,7 +770,9 @@ async def _gmf_update_group(group_id: str, data: GMFGroupUpdate):
         raise HTTPException(400, "group_id không hợp lệ")
     res = await _db.zalo_gmf_groups.update_one(
         {"_id": f"{oa_id}:{group_id}", "oa_id": oa_id, "group_id": group_id},
-        {"$set": {"enabled": data.enabled, "updated_at": _utc()}}
+        {"$set": ({"enabled": True, "updated_at": _utc()} if data.enabled else
+                  {"enabled": False, "learning_enabled": False,
+                   "learning_notice_confirmed": False, "updated_at": _utc()})}
     )
     if not res.matched_count:
         raise HTTPException(404, "Nhóm chưa có sự kiện webhook đã xác thực từ Zalo")
@@ -855,6 +860,10 @@ async def webhook(request: Request):
     if event == "user_withdraw":
         user_id = str(data.get("user_id") or "")
         if user_id:
+            try:
+                await zalo_group_memory.erase_user(oa_id, user_id)
+            except Exception:
+                log.warning("Unable to erase GMF memory for withdrawing user")
             chat_id = f"{oa_id}:{user_id}"
             await _db.zalo_messages.delete_many({"chat_id": chat_id})
             await _db.zalo_chats.delete_one({"_id": chat_id})
@@ -892,6 +901,18 @@ async def webhook(request: Request):
             {"_id": group_doc_id, "enabled": True}, {"_id": 1})
         if not approved:
             return {"ok": True, "ignored": "gmf_not_approved"}
+        # Every verified GROUP text event can be archived (including no @mention)
+        # only if the Owner explicitly enabled recording AND notified members.
+        # This is a silent, DB-only step: no OpenAI call or Zalo reply.
+        # Do not let a memory database failure block the ordinary mention bot.
+        try:
+            await zalo_group_memory.capture(
+                oa_id, group_id, sender,
+                str((data.get("message") or {}).get("msg_id") or (data.get("message") or {}).get("message_id") or ""),
+                _extract_text(data), str(data.get("timestamp") or ""),
+            )
+        except Exception:
+            log.exception("GMF passive archive failed (group message is not logged)")
         mentioned = _group_mention_text(_extract_text(data), oa_id)
         if mentioned is None:
             return {"ok": True, "ignored": "gmf_not_mentioned"}
