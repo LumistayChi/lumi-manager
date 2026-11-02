@@ -21,6 +21,7 @@ const Finance = lazy(() => import("./pages/Finance"));
 const InvoicePrint = lazy(() => import("./pages/InvoicePrint"));
 const Notifications = lazy(() => import("./pages/Notifications"));
 const Settings = lazy(() => import("./pages/Settings"));
+const KnowledgeBase = lazy(() => import("./pages/KnowledgeBase"));
 
 const PageLoader = () => (
   <div className="min-h-[240px] flex items-center justify-center text-sm text-slate-500">Đang tải trang...</div>
@@ -56,6 +57,7 @@ function App() {
               <Route path="finance" element={<Finance />} />
               <Route path="notifications" element={<Notifications />} />
               <Route path="settings" element={<Settings />} />
+              <Route path="knowledge" element={<KnowledgeBase />} />
             </Route>
           </Routes>
         </Suspense>
