@@ -82,9 +82,20 @@ def _http_json(url: str, payload: dict, headers: dict, *, form=False, timeout=25
             body = res.read(1_000_000).decode("utf-8", errors="replace")
         return json.loads(body)
     except urllib.error.HTTPError as exc:
-        # Never log access/refresh tokens or Authorization Codes.
-        log.warning("Provider API %s returned HTTP %s", urllib.parse.urlsplit(url).hostname, exc.code)
-        raise RuntimeError(f"Dịch vụ ngoài trả lỗi HTTP {exc.code}") from exc
+        # Diagnose using numeric provider codes only, never log body, keys or tokens.
+        provider = urllib.parse.urlsplit(url).hostname
+        api_error = None
+        if provider == "openapi.zalo.me":
+            try:
+                parsed = json.loads(exc.read(8192).decode("utf-8", errors="replace"))
+                code = parsed.get("error") if isinstance(parsed, dict) else None
+                if isinstance(code, int) or (isinstance(code, str) and re.fullmatch(r"-?\d{1,8}", code)):
+                    api_error = str(code)
+            except (ValueError, TypeError):
+                pass
+        log.warning("Provider API %s HTTP=%s api_error=%s", provider, exc.code, api_error)
+        suffix = f"; Zalo code {api_error}" if api_error is not None else ""
+        raise RuntimeError(f"Dịch vụ ngoài trả lỗi HTTP {exc.code}{suffix}") from exc
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise RuntimeError("Không kết nối được dịch vụ ngoài hoặc phản hồi không hợp lệ") from exc
 
@@ -227,7 +238,10 @@ def _send_message(access_token: str, user_id: str, message: str) -> dict:
         "message": {"text": message[:2000]},
     }, {"access_token": access_token, "Content-Type": "application/json"}, timeout=20)
     if result.get("error") not in (None, 0, "0"):
-        raise RuntimeError(f"Zalo từ chối gửi tin (mã {str(result.get('error'))[:20]})")
+        code = str(result.get("error"))[:20]
+        # Error codes are safe to log. Do not record provider message or user text.
+        log.warning("Zalo outbound send rejected: error_code=%s", code)
+        raise RuntimeError(f"Zalo từ chối gửi tin (mã {code})")
     return result
 
 
@@ -312,6 +326,14 @@ async def _process_event(event: dict):
     return "replied"
 
 
+def _safe_failure(exc: Exception) -> str:
+    """Limited diagnostic message; never reveal secrets, tokens or message text."""
+    message = str(exc)
+    if message.startswith(("Zalo từ chối gửi tin", "Dịch vụ ngoài trả lỗi HTTP", "OA chưa cấp quyền", "OPENAI_API_KEY chưa được cấu hình", "Không thể kết nối dịch vụ ngoài")):
+        return message[:140]
+    return type(exc).__name__
+
+
 async def _run_worker():
     """Mongo-backed event queue; short ACK, retried pending jobs after restart."""
     while True:
@@ -338,13 +360,15 @@ async def _run_worker():
                                              "$unset": {"lease_until": "", "retry_at": ""}},
                 )
             except Exception as exc:
-                log.warning("Zalo message processing failed: %s", type(exc).__name__)
+                failure = _safe_failure(exc)
+                log.warning("Zalo message processing failed: reason=%s", failure)
                 attempts = event.get("attempts", 1)
                 if attempts >= 3:
                     update = {"status": "needs_attention", "updated_at": _utc()}
                 else:
                     update = {"status": "queued", "retry_at": _utc() + timedelta(seconds=30 * attempts),
                               "updated_at": _utc()}
+                update["last_error"] = failure
                 await _db.zalo_events.update_one(
                     {"_id": event["_id"]}, {"$set": update, "$unset": {"lease_until": ""}},
                 )
@@ -412,6 +436,8 @@ def initialize(db, owner_dependency):
     router.add_api_route("/status", _status, methods=["GET"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/connect", _connect, methods=["POST"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/settings", _settings, methods=["PATCH"], dependencies=[Depends(owner_dependency)])
+    router.add_api_route("/diagnostics", _diagnostics, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["Zalo Diagnostics"])
+    router.add_api_route("/diagnostics/test-send", _diagnostic_test_send, methods=["POST"], dependencies=[Depends(owner_dependency)], tags=["Zalo Diagnostics"])
     router.add_api_route("/chats", _chats, methods=["GET"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/chats/{user_id}", _chat_detail, methods=["GET"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/chats/{user_id}/mode", _chat_mode, methods=["PATCH"], dependencies=[Depends(owner_dependency)])
@@ -655,3 +681,62 @@ async def _chat_mode(user_id: str, data: ChatModeUpdate):
     if not result.matched_count:
         raise HTTPException(404, "Không tìm thấy hội thoại")
     return {"mode": data.mode}
+
+
+class DiagnosticSendInput(BaseModel):
+    user_id: str
+
+
+async def _diagnostics():
+    """Read-only, owner-only health of the incoming event queue and internal link."""
+    oa_id = _cfg("ZALO_OA_ID", required=True)
+    status_values = ("queued", "processing", "needs_attention", "skipped", "replied", "internal_replied")
+    counts = {status: await _db.zalo_events.count_documents({"oa_id": oa_id, "status": status})
+              for status in status_values}
+    recent = await _db.zalo_events.find({"oa_id": oa_id},
+        {"_id": 0, "status": 1, "attempts": 1, "created_at": 1, "updated_at": 1,
+         "user_id": 1, "last_error": 1}).sort("created_at", -1).limit(12).to_list(12)
+    for event in recent:
+        user_id = str(event.pop("user_id", ""))
+        event["user_last4"] = user_id[-4:] if user_id else ""
+    cfg = await _db.zalo_settings.find_one({"_id": oa_id}) or {}
+    return {
+        "connected": bool(await _db.zalo_tokens.find_one({"_id": oa_id}, {"_id": 1})),
+        "internal_enabled": os.environ.get("ZALO_INTERNAL_ENABLED", "false").lower() == "true",
+        "internal_only": os.environ.get("ZALO_INTERNAL_ONLY", "false").lower() == "true",
+        "public_ai_enabled": cfg.get("ai_enabled", False),
+        "active_staff_links": await _db.zalo_internal_staff.count_documents({"oa_id": oa_id, "active": True}),
+        "inbound_chats": await _db.zalo_chats.count_documents({"oa_id": oa_id}),
+        "assistant_messages": await _db.zalo_messages.count_documents({"chat_id": {"$regex": "^" + re.escape(oa_id) + ":"}, "role": "assistant"}),
+        "event_status_counts": counts,
+        "recent_events": recent,
+        "diagnostic_note": "A received webhook (200) does not prove that an outgoing reply was delivered."
+    }
+
+
+async def _diagnostic_test_send(data: DiagnosticSendInput):
+    """Owner-triggered test to an existing chat with a recent inbound user message."""
+    oa_id = _cfg("ZALO_OA_ID", required=True)
+    user_id = data.user_id.strip()
+    if not re.fullmatch(r"[0-9]{8,25}", user_id):
+        raise HTTPException(400, "user_id không hợp lệ")
+    chat = await _db.zalo_chats.find_one({"_id": f"{oa_id}:{user_id}"})
+    if not chat:
+        raise HTTPException(404, "Không tìm thấy hội thoại Zalo này trong LUMI MANAGER")
+    last_user_message = await _db.zalo_messages.find_one(
+        {"chat_id": f"{oa_id}:{user_id}", "role": "user"},
+        {"created_at": 1}, sort=[("created_at", -1)])
+    last = (last_user_message or {}).get("created_at")
+    if last and last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    if not last or last < _utc() - timedelta(hours=48):
+        raise HTTPException(409, "Cần người dùng nhắn tin mới trước khi thử gửi")
+    try:
+        token = await _access_token(oa_id)
+        result = await asyncio.to_thread(
+            _send_message, token, user_id,
+            "LUMI STAY: Tin nhắn kiểm tra kết nối Zalo OA từ LUMI MANAGER.")
+    except Exception as exc:
+        raise HTTPException(502, "Gửi tin thử thất bại: " + _safe_failure(exc)) from exc
+    return {"ok": True, "zalo_error": result.get("error"),
+            "message_id_present": bool((result.get("data") or {}).get("message_id"))}
