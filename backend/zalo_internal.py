@@ -256,10 +256,10 @@ async def _create_task(staff, house, room, description):
 
 
 async def _task_list(staff, house=""):
-    """Open work recorded by LUMI Zalo, always scoped by staff property IDs.
+    """Group unfinished Zalo OA tasks by authorized property, then list its work.
 
-    This collection is separate from any task tracker not yet integrated into
-    LUMI MANAGER. Do not imply the result covers unconnected work systems.
+    One formatted result is shared by the CV command, AI Agent tool and group
+    mentions, so all three channels display the same property-first layout.
     """
     props = await _properties(staff)
     if house.strip():
@@ -269,35 +269,68 @@ async def _task_list(staff, house=""):
         props = [prop]
     if not props:
         return "Bạn chưa được phân quyền tòa nhà nào."
+
     ids = [p["id"] for p in props]
     query = {"property_id": {"$in": ids}, "status": {"$in": ["open", "in_progress"]}}
-    # Count first: a Zalo message cannot hold the complete list if it is long.
     total = await _db.zalo_internal_tasks.count_documents(query)
     if not total:
         return ("Không có công việc chưa hoàn thành được ghi nhận qua Zalo OA "
                 "trong phạm vi nhà bạn được phép xem. "
                 "Các đầu việc từ nguồn khác chưa được tích hợp vào danh sách này.")
+
+    # Only request staff-authorized tasks; one read covers at most 200 recent
+    # tasks, with a clear notice if the full list exceeds the Zalo text limit.
     tasks = await _db.zalo_internal_tasks.find(
         query,
-        {"_id": 0, "code": 1, "property_id": 1, "room_name": 1, "title": 1, "status": 1}
-    ).sort("updated_at", -1).limit(30).to_list(30)
-    names = {p["id"]: p.get("name", "?") for p in props}
-    lines = [f"CÔNG VIỆC CHƯA HOÀN THÀNH QUA ZALO OA: {total} việc"]
+        {"_id": 0, "code": 1, "property_id": 1, "room_name": 1, "title": 1,
+         "status": 1}
+    ).sort("updated_at", -1).limit(200).to_list(200)
+    grouped = {}
+    for task in tasks:
+        grouped.setdefault(task.get("property_id"), []).append(task)
+
+    def _house_sort_key(prop):
+        # Human-friendly sorting: 29, 86, 178, 252, 681 (not alphabetical
+        # string sorting where 178 would appear before 29).
+        name = str(prop.get("name") or "").strip()
+        number = re.match(r"^(\d+)", name)
+        return (0, int(number.group(1)), _norm(name)) if number else (1, 0, _norm(name))
+
+    property_order = sorted((p for p in props if grouped.get(p["id"])), key=_house_sort_key)
+    names = {p["id"]: (p.get("name") or "Không rõ tòa nhà") for p in props}
+    lines = [f"CÔNG VIỆC CHƯA HOÀN THÀNH: {total} việc"]
+    source_note = "Nguồn: công việc ghi nhận qua Zalo OA; chưa gồm nguồn khác."
+    # Keep enough room for a truncation notice and the source note. Zalo's
+    # outgoing message is limited to approximately 1,900 characters.
+    content_limit = 1650
     displayed = 0
-    for t in tasks:
-        status = "Đang xử lý" if t.get("status") == "in_progress" else "Chưa xử lý"
-        detail = (f"• {t.get('code', '?')} | {names.get(t.get('property_id'), '?')} / "
-                  f"{t.get('room_name') or 'Khu vực chung'} | {status}: "
-                  f"{str(t.get('title') or '')[:70]}")
-        # Reserve room for source and incomplete-list notice.
-        if len("\n".join(lines + [detail])) > 1550:
+    limit_reached = False
+    for prop in property_order:
+        entries = grouped[prop["id"]]
+        heading = f"🏢 {names[prop['id']]} ({len(entries)} việc)"
+        heading_written = False
+        for task in entries:
+            room = str(task.get("room_name") or "Khu vực chung").strip()[:70]
+            title = re.sub(r"\s+", " ", str(task.get("title") or "Chưa có mô tả")).strip()[:140]
+            status = "Đang xử lý" if task.get("status") == "in_progress" else "Chưa xử lý"
+            code = str(task.get("code") or "Không có mã").strip()
+            item = f"• {room}: {title}\n  {status} · {code}"
+            addition = (["", heading] if not heading_written else []) + [item]
+            if len("\n".join(lines + addition)) > content_limit:
+                limit_reached = True
+                break
+            lines.extend(addition)
+            heading_written = True
+            displayed += 1
+        # Keep the output in house order: never jump to a later house when an
+        # earlier house has an undisplayed task because of the message cap.
+        if limit_reached:
             break
-        lines.append(detail)
-        displayed += 1
+
     if displayed < total:
         lines.append(f"Đang hiển thị {displayed}/{total} việc do giới hạn tin Zalo. "
-                     "Owner có thể xem đầy đủ tại GET /api/zalo/internal/tasks.")
-    lines.append("Nguồn: việc ghi nhận qua Zalo OA; chưa gồm nguồn khác chưa tích hợp.")
+                     "Xem đầy đủ tại GET /api/zalo/internal/tasks.")
+    lines.append(source_note)
     return "\n".join(lines)[:1850]
 
 
