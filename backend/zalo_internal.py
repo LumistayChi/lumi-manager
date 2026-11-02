@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import time
 import unicodedata
 import uuid
 from datetime import datetime, date, timedelta, timezone
@@ -79,9 +80,15 @@ async def _staff_of_zalo(oa_id, zalo_user_id):
 
 
 async def _reply(oa_id, user_id, text, send, get_token):
-    token = await get_token(oa_id)
-    message = str(text)[:1900]
-    await asyncio.to_thread(send, token, user_id, message)
+    begin = time.perf_counter()
+    try:
+        token = await get_token(oa_id)
+        message = str(text)[:1900]
+        await asyncio.to_thread(send, token, user_id, message)
+    finally:
+        # Report only timing, never access tokens or message contents.
+        import zalo_integration
+        zalo_integration.record_perf("zalo_send_ms", round((time.perf_counter() - begin) * 1000))
     await _db.zalo_messages.insert_one({
         "chat_id": f"{oa_id}:{user_id}", "role": "assistant", "text": message,
         "created_at": _now(),
@@ -135,8 +142,10 @@ def _property_match(text, properties):
     return None, "ambiguous" if matches else "not_found"
 
 
-async def _resolve_property(text, staff):
-    properties = await _properties(staff)
+async def _resolve_property(text, staff, properties=None):
+    # An optional pre-fetched list must already come from _properties(staff).
+    # Avoid querying Mongo twice when a read request has just loaded it.
+    properties = properties if properties is not None else await _properties(staff)
     if not text.strip() and len(properties) == 1:
         return properties[0], None
     needle = re.sub(r"^(?:nha|toanha|toa|coso)", "", _norm(text))
@@ -174,7 +183,7 @@ async def _resolve_room(prop, room_text):
 async def _vacancies(staff, house=""):
     props = await _properties(staff)
     if house.strip():
-        prop, err = await _resolve_property(house, staff)
+        prop, err = await _resolve_property(house, staff, props)
         if err: return err
         props = [prop]
     if not props: return "Bạn chưa được phân quyền tòa nhà nào."
@@ -202,7 +211,7 @@ async def _vacancies(staff, house=""):
 async def _expiring(staff, days=30, house=""):
     props = await _properties(staff)
     if house.strip():
-        prop, err = await _resolve_property(house, staff)
+        prop, err = await _resolve_property(house, staff, props)
         if err: return err
         props = [prop]
     if not props: return "Bạn chưa được phân quyền tòa nhà nào."
@@ -243,22 +252,48 @@ async def _create_task(staff, house, room, description):
 
 
 async def _task_list(staff, house=""):
+    """Open work recorded by LUMI Zalo, always scoped by staff property IDs.
+
+    This collection is separate from any task tracker not yet integrated into
+    LUMI MANAGER. Do not imply the result covers unconnected work systems.
+    """
     props = await _properties(staff)
     if house.strip():
-        prop, err = await _resolve_property(house, staff)
-        if err: return err
+        prop, err = await _resolve_property(house, staff, props)
+        if err:
+            return err
         props = [prop]
-    if not props: return "Bạn chưa được phân quyền tòa nhà nào."
+    if not props:
+        return "Bạn chưa được phân quyền tòa nhà nào."
     ids = [p["id"] for p in props]
-    tasks = await _db.zalo_internal_tasks.find({"property_id": {"$in": ids}, "status": {"$ne": "resolved"}},
-      {"_id": 0, "code": 1, "property_id": 1, "room_name": 1, "title": 1, "status": 1}
+    query = {"property_id": {"$in": ids}, "status": {"$in": ["open", "in_progress"]}}
+    # Count first: a Zalo message cannot hold the complete list if it is long.
+    total = await _db.zalo_internal_tasks.count_documents(query)
+    if not total:
+        return ("Không có công việc chưa hoàn thành được ghi nhận qua Zalo OA "
+                "trong phạm vi nhà bạn được phép xem. "
+                "Các đầu việc từ nguồn khác chưa được tích hợp vào danh sách này.")
+    tasks = await _db.zalo_internal_tasks.find(
+        query,
+        {"_id": 0, "code": 1, "property_id": 1, "room_name": 1, "title": 1, "status": 1}
     ).sort("updated_at", -1).limit(30).to_list(30)
-    pn = {p["id"]: p["name"] for p in props}
-    if not tasks: return "Không có công việc đang mở tại các nhà được phân quyền."
-    lines = ["CÔNG VIỆC CHƯA HOÀN THÀNH:"]
+    names = {p["id"]: p.get("name", "?") for p in props}
+    lines = [f"CÔNG VIỆC CHƯA HOÀN THÀNH QUA ZALO OA: {total} việc"]
+    displayed = 0
     for t in tasks:
-        status = "Đang xử lý" if t["status"] == "in_progress" else "Mới"
-        lines.append(f"• {t['code']} | {pn.get(t['property_id'],'?')}/{t.get('room_name') or 'Chung'} | {status}: {t.get('title','')[:80]}")
+        status = "Đang xử lý" if t.get("status") == "in_progress" else "Chưa xử lý"
+        detail = (f"• {t.get('code', '?')} | {names.get(t.get('property_id'), '?')} / "
+                  f"{t.get('room_name') or 'Khu vực chung'} | {status}: "
+                  f"{str(t.get('title') or '')[:70]}")
+        # Reserve room for source and incomplete-list notice.
+        if len("\n".join(lines + [detail])) > 1550:
+            break
+        lines.append(detail)
+        displayed += 1
+    if displayed < total:
+        lines.append(f"Đang hiển thị {displayed}/{total} việc do giới hạn tin Zalo. "
+                     "Owner có thể xem đầy đủ tại GET /api/zalo/internal/tasks.")
+    lines.append("Nguồn: việc ghi nhận qua Zalo OA; chưa gồm nguồn khác chưa tích hợp.")
     return "\n".join(lines)[:1850]
 
 
@@ -297,7 +332,7 @@ async def _property_overview(staff, house=""):
     """Summarize rooms via scoped database queries; never send tenant or contract PII."""
     props = await _properties(staff)
     if house.strip():
-        prop, error = await _resolve_property(house, staff)
+        prop, error = await _resolve_property(house, staff, props)
         if error:
             return error
         props = [prop]

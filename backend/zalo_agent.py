@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import time
 import secrets
 import unicodedata
 from datetime import timedelta, datetime
@@ -105,7 +106,15 @@ def _request_sync(http_json, payload):
 
 
 async def _request(http_json, payload):
-    return await asyncio.to_thread(_request_sync, http_json, payload)
+    """Track provider time, without logging user text or OpenAI payloads."""
+    start = time.perf_counter()
+    try:
+        return await asyncio.to_thread(_request_sync, http_json, payload)
+    finally:
+        # Imported lazily so the integration module can import this agent.
+        import zalo_integration
+        zalo_integration.record_perf("openai_ms", round((time.perf_counter() - start) * 1000))
+        zalo_integration.record_perf("openai_calls", 1)
 
 
 def _response_text(resp):
@@ -182,6 +191,9 @@ async def _web_answer(question, http_json, staff):
                "tools": [{"type": "web_search", "search_context_size": "low"}],
                "tool_choice": "required", "store": False,
                "max_output_tokens": 550}
+    effort = setting("ZALO_AGENT_REASONING_EFFORT", "low").lower()
+    if effort in {"none", "minimal", "low", "medium", "high"}:
+        payload["reasoning"] = {"effort": effort}
     try:
         resp = await _request(http_json, payload)
         answer = _response_text(resp)
@@ -322,6 +334,90 @@ async def _dispatch(name, args, staff):
     return "Công cụ không được phép."
 
 
+# Deterministic, high-confidence read-only queries skip OpenAI entirely.
+# Ambiguous, multi-intent, write, policy and public-web requests go to the agent.
+_FAST_WRITE = re.compile(
+    r"\b(tao|them|sua|xoa|cap nhat|doi|chuyen|gan|ghi nho|nho rang|luu|"
+    r"bao su co|bao hong|giao viec|phan cong|dong y|huy|phe duyet|gia han)\b"
+)
+_FAST_COMPOSITE = re.compile(r"\b(va|dong thoi|so sanh|tai sao|vi sao|phan tich|"
+                             r"nen|de xuat|uu tien|cai nao|nhieu nhat|it nhat)\b")
+
+
+def _extract_house_fast(s):
+    """Extract an explicit house name only; cannot expand staff permissions."""
+    # "tat ca cac nha cua LUMI" describes the scope of a read, not a house.
+    # The previous parser treated "cua lumi stay" as a house name.
+    if re.search(r"\b(?:tat ca|toan bo|moi|khap)\s+(?:(?:cac|nhung)\s+)?(?:nha|toa nha|toanha|co so|chi nhanh)\b", s):
+        return ""
+    if re.search(r"\b(?:cac|nhung)\s+(?:nha|toa nha|toanha|co so|chi nhanh)\s+(?:cua|thuoc)\s+lumi\b", s):
+        return ""
+    matches = list(re.finditer(
+        r"\b(?:nha|toa nha|toanha|co so)\s+(.+?)"
+        r"(?=\s+(?:co|con|dang|hien|duoc|bao nhieu|phong|sap|het|"
+        r"la|khong|nay|do|trong|nao)\b|[?.!,]|$)", s))
+    if len(matches) != 1:
+        return None if matches else ""
+    house = matches[0].group(1).strip()
+    if not house or house in {"nao", "nhung", "tat ca", "cac", "lumi"}:
+        return ""
+    if len(house) > 65 or len(house.split()) > 8:
+        return None
+    return house
+
+
+def _fast_read_route(question):
+    """Pure routing (no side effects). Never guess a house or imply a write."""
+    if len(question) > 260:
+        return None
+    s = re.sub(r"\s+", " ", _fold(question)).strip()
+    if (not s or _FAST_WRITE.search(s) or _FAST_COMPOSITE.search(s) or
+            re.search(r"\b(nhieu|it|cao|thap)\b.*\b(nhat|hon)\b", s)):
+        return None
+    if _external_fresh_question(question):
+        return None
+    is_house = bool(re.search(r"\b(?:nha|toa nha|toanha|co so)\b", s))
+    if is_house and (re.search(
+            r"\b(?:danh sach|liet ke)\s+(?:tat ca |toan bo |cac |nhung )?"
+            r"(?:nha|toa nha|toanha|co so)\b", s) or
+            re.search(r"\b(?:bao nhieu nha|tong so nha|co nhung nha nao|"
+                      r"cac nha nao|nhung nha nao)\b", s) or
+            re.search(r"\blumi (?:hien (?:nay )?)?co (?:nhung |cac )?nha nao\b", s)):
+        return ("get_properties", {})
+    if re.search(r"\b(?:phong|can ho)\b", s):
+        if re.search(r"\b(?:bao nhieu phong|tong so phong|thong ke phong|tinh trang phong)\b", s):
+            name = _extract_house_fast(s)
+            return ("get_room_overview", {"house": name}) if name is not None else None
+        if re.search(r"\b(?:phong trong|con phong|con trong|phong nao trong|"
+                     r"phong nao dang trong|danh sach phong trong)\b", s):
+            name = _extract_house_fast(s)
+            return ("get_vacancies", {"house": name}) if name is not None else None
+    if "hop dong" in s and re.search(r"\b(het han|sap het han|dao han)\b", s):
+        name = _extract_house_fast(s)
+        if name is None: return None
+        match = re.search(r"\b(\d{1,2}) ngay\b", s)
+        days = int(match.group(1)) if match else (7 if "tuan toi" in s else 30)
+        return ("get_expiring_contracts", {"house": name, "days": min(90, max(1, days))})
+    # Unfinished tasks are a core internal read. Handle natural Vietnamese
+    # phrasing directly rather than sending an unambiguous DB query through AI.
+    if re.search(r"\b(cong viec|dau viec|su co|viec ton|viec chua|viec dang|cac viec|danh sach viec)\b", s) and re.search(
+            r"\b(danh sach|liet ke|chua xong|chua xu ly|chua giai quyet|chua hoan thanh|"
+            r"chua duoc xu ly|chua duoc giai quyet|dang mo|dang xu ly|"
+            r"ton dong|con ton dong|con nhung|con viec|co nhung)\b", s):
+        name = _extract_house_fast(s)
+        return ("get_open_tasks", {"house": name}) if name is not None else None
+    return None
+
+
+async def _fast_read_answer(question, staff):
+    if not flag("ZALO_AGENT_FAST_PATH", "true"):
+        return None
+    route = _fast_read_route(question)
+    if route is None:
+        return None
+    return str(await _dispatch(route[0], route[1], staff))[:1850]
+
+
 async def _agent_answer(question, staff, http_json):
     prev = await ops._db.zalo_agent_context.find_one({
         "_id": f"{staff['oa_id']}:{staff['zalo_user_id']}", "expires_at": {"$gt": ops._now()}},
@@ -351,6 +447,9 @@ async def _agent_answer(question, staff, http_json):
         ("phong", "toa nha", "nha lumi", "lumi co", "cong viec", "su co", "hop dong",
          "het han", "bao cao", "quy trinh lumi", "noi quy lumi", "quy dinh lumi", "86 tqd"))
     staged = None
+    last_scoped_read = None  # Never discard verified, staff-scoped DB results.
+    safe_read_tools = {"get_properties", "get_room_overview", "get_vacancies",
+                       "get_open_tasks", "get_expiring_contracts", "search_company_knowledge"}
     for iteration in range(3):
         payload = {"model": setting("ZALO_OPENAI_MODEL", "gpt-6-luna"),
                    "instructions": sys, "input": items,
@@ -358,6 +457,9 @@ async def _agent_answer(question, staff, http_json):
                    "tool_choice": "required" if iteration == 0 and needs_internal_tool else "auto",
                    "parallel_tool_calls": False,
                    "store": False, "max_output_tokens": 650}
+        effort = setting("ZALO_AGENT_REASONING_EFFORT", "low").lower()
+        if effort in {"none", "minimal", "low", "medium", "high"}:
+            payload["reasoning"] = {"effort": effort}
         resp = await _request(http_json, payload)
         output = resp.get("output") or []
         calls = [p for p in output if p.get("type") == "function_call"]
@@ -378,9 +480,28 @@ async def _agent_answer(question, staff, http_json):
                 tool_result = "Công cụ đang gặp lỗi. Chưa có thay đổi dữ liệu."
             if call.get("name", "").startswith("prepare_") and "Nhắn ĐỒNG Ý" in tool_result:
                 staged = tool_result
+            if call.get("name") in safe_read_tools:
+                last_scoped_read = str(tool_result)[:1850]
             items.append({"type": "function_call_output", "call_id": call.get("call_id"),
                           "output": str(tool_result)[:2600]})
-    return (staged or "Tôi đã tra cứu nhưng chưa thể tổng hợp câu trả lời. Bạn thử hỏi rõ hơn một vấn đề.")[:1850]
+            # A staged operation is NEVER committed here. It requires a separate
+            # user confirmation; a second OpenAI call is unnecessary and slower.
+            if staged:
+                return str(staged)[:1850]
+            # Existing tools produce privacy-scoped, readable Vietnamese answers.
+            # For a single simple lookup, skip an extra provider round trip.
+            if (flag("ZALO_AGENT_TOOL_DIRECT_REPLY", "true") and len(calls) == 1
+                    and _fast_read_route(question) is not None
+                    and call.get("name") in {"get_properties", "get_room_overview", "get_vacancies",
+                                             "get_open_tasks", "get_expiring_contracts"}):
+                return str(tool_result)[:1850]
+    # A model may keep requesting tools until the loop limit. Prefer the
+    # verified, already permission-filtered read result to a misleading error.
+    if staged:
+        return staged[:1850]
+    if last_scoped_read:
+        return last_scoped_read
+    return "Chưa có kết quả truy vấn đáng tin cậy. Bạn thử lệnh CV hoặc liên hệ quản trị viên để kiểm tra hệ thống."
 
 
 async def handle(event, staff, send, get_token, http_json):
@@ -408,6 +529,8 @@ async def handle(event, staff, send, get_token, http_json):
         else: answer = (await ops._task_list(staff))[:850] + "\n" + (await ops._expiring(staff))[:850]
     elif _external_fresh_question(text):
         answer = await _web_answer(text, http_json, staff)
+    elif (quick := await _fast_read_answer(text, staff)) is not None:
+        answer = quick
     elif not setting("OPENAI_API_KEY"):
         answer = "Chưa có OPENAI_API_KEY. Dùng HELP, TRONG, CV hoặc HETHAN, hoặc nhờ Owner thiết lập API key."
     else:
