@@ -224,7 +224,7 @@ def _is_general_chat(question):
         "lumi", "phong", "toa nha", "nha ", "cong viec", "dau viec", "hop dong",
         "su co", "khach thue", "noi quy", "quy trinh", "bao cao", "cong no",
         "hoa don", "doanh thu", "loi nhuan", "nhan vien", "quan ly", "86 tqd",
-        "tqd", "pvc", "chinh sach", "du lieu", "database", "mongo", "ghi nho",
+        "tqd", "pvc", "chinh sach", "quy dinh", "bao hanh", "noi that", "sua chua", "chi phi", "ky thuat", "sop", "du lieu", "database", "mongo", "ghi nho",
         "nho rang", "tao viec", "phan cong", "cap nhat", "danh sach",
     )
     return not any(x in s for x in internal)
@@ -374,6 +374,8 @@ async def _web_answer(question, http_json, staff):
 
 
 async def _retrieve_knowledge(staff, query):
+    import zalo_knowledge
+    approved_docs = await zalo_knowledge.search_approved(staff, query)
     words = {w for w in re.findall(r"[a-z0-9]{3,}", _fold(query)) if w not in {"cho", "toi", "the", "nao", "lumi", "quy", "dinh", "cong", "viec"}}
     permitted = [p["id"] for p in await ops._properties(staff)]
     query_filter = {"active": True}
@@ -393,9 +395,9 @@ async def _retrieve_knowledge(staff, query):
         if rank:
             scored.append((rank, doc))
     scored.sort(key=lambda r: r[0], reverse=True)
-    if not scored:
-        return "Chưa tìm thấy chính sách đã được phê duyệt phù hợp. Không tự khẳng định đây là quy định LUMI."
-    return "\n\n".join(f"[{d.get('category','SOP')}] {d.get('title','')}\n{d.get('content','')[:900]}" for _, d in scored[:3])[:2500]
+    previous = "\n\n".join(f"[{d.get('category','SOP')}] {d.get('title','')}\n{d.get('content','')[:900]}" for _, d in scored[:2])[:1800]
+    return ("\n\n".join(x for x in (approved_docs, previous) if x)[:5500] or
+            "Chưa tìm thấy chính sách đã được phê duyệt phù hợp. Không tự khẳng định đây là quy định LUMI.")
 
 
 async def _stage(staff, kind, fields):
@@ -610,7 +612,7 @@ async def _agent_answer(question, staff, http_json):
     items = [{"role": "user", "content": _redact(question)}]
     needs_internal_tool = any(word in _fold(question) for word in
         ("phong", "toa nha", "nha lumi", "lumi co", "cong viec", "su co", "hop dong",
-         "het han", "bao cao", "quy trinh lumi", "noi quy lumi", "quy dinh lumi", "86 tqd"))
+         "het han", "bao cao", "quy trinh", "noi quy", "chinh sach", "quy dinh", "bao hanh", "sop", "86 tqd"))
     staged = None
     last_scoped_read = None  # Never discard verified, staff-scoped DB results.
     safe_read_tools = {"get_properties", "get_room_overview", "get_vacancies",
@@ -782,6 +784,8 @@ async def _remove_knowledge(knowledge_id: str):
 
 
 def initialize(router, owner_dependency):
+    import zalo_knowledge
+    zalo_knowledge.initialize(router, owner_dependency, ops._db)
     deps = [Depends(owner_dependency)]
     router.add_api_route("/agent/diagnostics", _agent_diagnostics, methods=["GET"], dependencies=deps, tags=["LUMI Agent"])
     router.add_api_route("/agent/test-openai", _agent_test_openai, methods=["POST"], dependencies=deps, tags=["LUMI Agent"])
@@ -794,6 +798,8 @@ def initialize(router, owner_dependency):
 
 
 async def setup_indexes():
+    import zalo_knowledge
+    await zalo_knowledge.setup_indexes(ops._db)
     await ops._db.zalo_agent_aliases.create_index("property_id")
     await ops._db.zalo_agent_knowledge.create_index([("active", 1), ("category", 1)])
     await ops._db.zalo_agent_knowledge.create_index("id", unique=True)
