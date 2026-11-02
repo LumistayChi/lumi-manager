@@ -2656,6 +2656,10 @@ async def dashboard(user: dict = Depends(get_current_user)):
 async def health():
     return {"status": "ok", "service": "lumi-manager"}
 
+# Zalo OA integration (separate module to avoid touching existing features)
+from zalo_integration import initialize as initialize_zalo, start_worker as start_zalo_worker, stop_worker as stop_zalo_worker
+api.include_router(initialize_zalo(db, require_owner))
+
 app.include_router(api)
 
 # Same-origin requests do not require CORS. These origins are mainly for local
@@ -3051,9 +3055,11 @@ async def startup():
     await backfill_contract_property_ids()
     await backfill_invoice_property_ids()
     await _backfill_invoice_payment_fields()
+    await start_zalo_worker()
 
 @app.on_event("shutdown")
 async def shutdown():
+    await stop_zalo_worker()
     client.close()
 
 # ------------------- Production frontend -------------------
