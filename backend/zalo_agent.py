@@ -13,6 +13,7 @@ import re
 import time
 import secrets
 import unicodedata
+import urllib.error
 from datetime import timedelta, datetime
 
 from fastapi import Depends, HTTPException
@@ -143,6 +144,170 @@ def _sources(resp):
     return found[:2]
 
 
+def _safe_provider_diagnostic(exc):
+    """Extract structured OpenAI errors without leaking requests, users or secrets."""
+    result = {"category": "unexpected_error", "exception_type": type(exc).__name__}
+    current = exc
+    for _ in range(5):
+        if isinstance(current, urllib.error.HTTPError):
+            result["http_status"] = int(current.code)
+            try:
+                body = json.loads(current.read(8192).decode("utf-8", "replace"))
+                err = body.get("error") if isinstance(body, dict) else {}
+                if isinstance(err, dict):
+                    for key in ("code", "type", "param"):
+                        value = err.get(key)
+                        if value is not None and re.fullmatch(r"[\w.:-]{1,80}", str(value)):
+                            result[key] = str(value)
+            except (ValueError, TypeError, UnicodeError):
+                pass
+            status = current.code
+            result["category"] = (
+                "invalid_api_key" if status == 401 else
+                "permission_denied" if status == 403 else
+                "not_found_or_model" if status == 404 else
+                "rate_limit_or_quota" if status == 429 else
+                "invalid_request" if status == 400 else
+                "provider_unavailable" if status >= 500 else "http_error")
+            if result.get("code") in {"model_not_found", "invalid_model"}:
+                result["category"] = "model_not_found"
+            return result
+        current = getattr(current, "__cause__", None)
+        if current is None:
+            break
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        result["category"] = "timeout"
+    elif "missing_openai_key" in str(exc):
+        result["category"] = "missing_openai_key"
+    elif "empty_model_output" in str(exc):
+        result["category"] = "empty_model_output"
+    return result
+
+
+async def _save_ai_error(exc, source):
+    info = _safe_provider_diagnostic(exc)
+    log.warning("LUMI AI failure source=%s status=%s code=%s param=%s type=%s",
+                source, info.get("http_status"), info.get("code"),
+                info.get("param"), info.get("exception_type"))
+    try:
+        await ops._db.zalo_agent_health.update_one({"_id": "latest"},
+            {"$set": {"last_error_at": ops._now(), "last_error": info,
+                      "last_error_source": source,
+                      "model": setting("ZALO_OPENAI_MODEL", "gpt-6-luna")}}, upsert=True)
+    except Exception:
+        log.warning("Unable to persist LUMI AI diagnostic (no user data logged)")
+    return info
+
+
+def _ai_unavailable_message(info):
+    category = info.get("category")
+    if category in {"model_not_found", "not_found_or_model"}:
+        return "LUMI AI chưa truy cập được model OpenAI đang chọn. Quản trị viên cần kiểm tra ZALO_OPENAI_MODEL và quyền dùng model trong OpenAI Project."
+    if category == "missing_openai_key":
+        return "LUMI AI chưa được cấu hình OPENAI_API_KEY. Quản trị viên cần kiểm tra Render Environment."
+    if category in {"invalid_api_key", "permission_denied"}:
+        return "LUMI AI đang lỗi xác thực hoặc quyền truy cập OpenAI API. Quản trị viên cần kiểm tra API Key và quyền của Project."
+    if category == "rate_limit_or_quota":
+        return "LUMI AI đang vượt hạn mức hoặc hết ngân sách OpenAI API. Quản trị viên cần kiểm tra Usage và Limits."
+    if category == "invalid_request":
+        return "LUMI AI gặp lỗi tham số khi gọi OpenAI. Quản trị viên xem GET /api/zalo/agent/diagnostics để biết trường bị từ chối."
+    return "LUMI AI hiện chưa kết nối được dịch vụ AI. Quản trị viên có thể kiểm tra GET /api/zalo/agent/diagnostics."
+
+
+# Friendly chat uses a simple Responses request: no tool schemas, no Web Search.
+# Operational questions continue through the permission-filtered Agent.
+def _is_general_chat(question):
+    s = _fold(question).strip()
+    if not s or len(s) > 1000:
+        return False
+    internal = (
+        "lumi", "phong", "toa nha", "nha ", "cong viec", "dau viec", "hop dong",
+        "su co", "khach thue", "noi quy", "quy trinh", "bao cao", "cong no",
+        "hoa don", "doanh thu", "loi nhuan", "nhan vien", "quan ly", "86 tqd",
+        "tqd", "pvc", "chinh sach", "du lieu", "database", "mongo", "ghi nho",
+        "nho rang", "tao viec", "phan cong", "cap nhat", "danh sach",
+    )
+    return not any(x in s for x in internal)
+
+
+def _conversation_key(staff):
+    """Separate 1:1 and each GMF context/pending operation per Zalo staff."""
+    base = f"{staff['oa_id']}:{staff['zalo_user_id']}"
+    return f"{base}:gmf:{staff['group_id']}" if staff.get('group_id') else base
+
+
+async def _friendly_chat(question, staff, http_json):
+    key = _conversation_key(staff)
+    prev = await ops._db.zalo_agent_context.find_one(
+        {"_id": key, "expires_at": {"$gt": ops._now()}},
+        {"_id": 0, "chat_turns": 1}) or {}
+    history = prev.get("chat_turns") or []
+    items = []
+    for turn in history[-6:]:
+        if not isinstance(turn, dict) or turn.get("role") not in {"user", "assistant"}:
+            continue
+        content = str(turn.get("content") or "")[:380]
+        if content:
+            items.append({"role": turn["role"], "content": _redact(content)})
+    items.append({"role": "user", "content": _redact(question)})
+    payload = {
+        "model": setting("ZALO_OPENAI_MODEL", "gpt-6-luna"),
+        "instructions": (
+            "Bạn là LUMI AI, trợ lý thân thiện, thông minh của LUMI STAY. "
+            "Trò chuyện bằng tiếng Việt tự nhiên như một đồng nghiệp, không cần nhắc menu lệnh. "
+            "Trả lời đúng trọng tâm, ngắn gọn, thân thiện, thường dưới 700 ký tự. "
+            "Có thể chào hỏi, giới thiệu bản thân, trao đổi ý tưởng, giải thích kiến thức phổ thông. "
+            "Không bịa dữ liệu riêng của LUMI STAY, không tự nói đã tra cứu CSDL hoặc internet. "
+            "Không tiết lộ hoặc yêu cầu mật khẩu, mã cửa, dữ liệu nhạy cảm. "
+            "Nếu người dùng muốn kiểm tra số liệu công ty, hướng dẫn hỏi rõ nội dung để hệ thống truy vấn có phân quyền."
+        ),
+        "input": items, "store": False, "max_output_tokens": 400,
+    }
+    response = await _request(http_json, payload)
+    answer = _response_text(response)
+    if not answer:
+        raise RuntimeError("empty_model_output")
+    # Save only short redacted general-chat turns, scoped to this staff's Zalo ID.
+    turns = (items + [{"role": "assistant", "content": _redact(answer)[:380]}])[-6:]
+    try:
+        await ops._db.zalo_agent_context.update_one(
+            {"_id": key}, {"$set": {"chat_turns": turns,
+                        "expires_at": ops._now() + timedelta(minutes=30)}}, upsert=True)
+    except Exception:
+        log.warning("LUMI AI could not save short chat context")
+    return answer[:1850]
+
+
+async def _agent_diagnostics():
+    try:
+        doc = await ops._db.zalo_agent_health.find_one({"_id": "latest"}, {"_id": 0}) or {}
+    except Exception:
+        doc = {"storage_warning": "Diagnostics database unavailable"}
+    return {"agent_enabled": flag("ZALO_AGENT_ENABLED"),
+            "model": setting("ZALO_OPENAI_MODEL", "gpt-6-luna"),
+            "openai_key_configured": bool(setting("OPENAI_API_KEY")),
+            "web_search_enabled": flag("ZALO_AGENT_WEB_ENABLED"),
+            **doc}
+
+
+async def _agent_test_openai():
+    """Owner-initiated provider connectivity test, with no staff/private data."""
+    import zalo_integration
+    payload = {"model": setting("ZALO_OPENAI_MODEL", "gpt-6-luna"),
+               "input": [{"role": "user", "content": "Trả lời đúng một từ: OK"}],
+               "store": False, "max_output_tokens": 100}
+    try:
+        resp = await _request(zalo_integration._http_json, payload)
+        out = _response_text(resp)
+        if not out:
+            raise RuntimeError("empty_model_output")
+        return {"ok": True, "model": payload["model"], "answer": out[:100]}
+    except Exception as exc:
+        info = await _save_ai_error(exc, "owner_test")
+        return {"ok": False, "model": payload["model"], "error": info,
+                "guidance": _ai_unavailable_message(info)}
+
+
 async def _daily_budget(oa_id, user_id):
     """Atomic reservation. Counts search-enabled requests, conservatively even when no search occurs."""
     today = ops._today().isoformat()
@@ -234,7 +399,7 @@ async def _retrieve_knowledge(staff, query):
 
 
 async def _stage(staff, kind, fields):
-    key = f"{staff['oa_id']}:{staff['zalo_user_id']}"
+    key = _conversation_key(staff)
     doc = {"kind": kind, "lumi_user_id": staff["id"], "oa_id": staff["oa_id"],
            "expires_at": ops._now() + timedelta(minutes=10), **fields}
     await ops._db.zalo_internal_pending.update_one({"_id": key}, {"$set": doc}, upsert=True)
@@ -288,7 +453,7 @@ async def _prepare_alias(staff, house, alias):
 
 async def _confirm(staff):
     item = await ops._db.zalo_internal_pending.find_one_and_delete({
-        "_id": f"{staff['oa_id']}:{staff['zalo_user_id']}",
+        "_id": _conversation_key(staff),
         "lumi_user_id": staff["id"], "expires_at": {"$gt": ops._now()}},
     )
     if not item:
@@ -420,7 +585,7 @@ async def _fast_read_answer(question, staff):
 
 async def _agent_answer(question, staff, http_json):
     prev = await ops._db.zalo_agent_context.find_one({
-        "_id": f"{staff['oa_id']}:{staff['zalo_user_id']}", "expires_at": {"$gt": ops._now()}},
+        "_id": _conversation_key(staff), "expires_at": {"$gt": ops._now()}},
         {"_id": 0, "last_user": 1, "last_answer": 1}) or {}
     context = ("Ngữ cảnh trước (tham khảo, KHÔNG phải dữ liệu thời gian thực): "
                + _redact(prev.get("last_user", ""))[:200] + " => "
@@ -460,7 +625,19 @@ async def _agent_answer(question, staff, http_json):
         effort = setting("ZALO_AGENT_REASONING_EFFORT", "low").lower()
         if effort in {"none", "minimal", "low", "medium", "high"}:
             payload["reasoning"] = {"effort": effort}
-        resp = await _request(http_json, payload)
+        try:
+            resp = await _request(http_json, payload)
+        except Exception as exc:
+            # Some permitted models reject optional reasoning.effort. Retry once
+            # without that optional field only when the provider identifies it.
+            info = _safe_provider_diagnostic(exc)
+            if (info.get("http_status") == 400 and
+                    str(info.get("param", "")).startswith("reasoning") and
+                    "reasoning" in payload):
+                payload.pop("reasoning", None)
+                resp = await _request(http_json, payload)
+            else:
+                raise
         output = resp.get("output") or []
         calls = [p for p in output if p.get("type") == "function_call"]
         if not calls:
@@ -510,7 +687,7 @@ async def handle(event, staff, send, get_token, http_json):
     if upper in {"dong y", "dongy", "xac nhan", "xacnhan"}:
         return await ops._reply(event["oa_id"], event["user_id"], await _confirm(staff), send, get_token)
     if upper in {"huy", "huy bo", "cancel"}:
-        await ops._db.zalo_internal_pending.delete_one({"_id": f"{staff['oa_id']}:{staff['zalo_user_id']}", "lumi_user_id": staff["id"]})
+        await ops._db.zalo_internal_pending.delete_one({"_id": _conversation_key(staff), "lumi_user_id": staff["id"]})
         return await ops._reply(event["oa_id"], event["user_id"], "Đã hủy yêu cầu chờ xác nhận.", send, get_token)
     if upper in {"help", "menu", "?", "tro giup"}:
         answer = ops._help() + "\n• AI Agent: có thể hỏi tự nhiên và dạy tên nhà bằng câu 'nhớ 86 TQD là nhà 86/1 Thích Quảng Đức' (Owner xác nhận)."
@@ -532,18 +709,20 @@ async def handle(event, staff, send, get_token, http_json):
     elif (quick := await _fast_read_answer(text, staff)) is not None:
         answer = quick
     elif not setting("OPENAI_API_KEY"):
-        answer = "Chưa có OPENAI_API_KEY. Dùng HELP, TRONG, CV hoặc HETHAN, hoặc nhờ Owner thiết lập API key."
+        answer = "LUMI AI chưa có OPENAI_API_KEY trên Render. Quản trị viên cần kiểm tra Environment."
     else:
+        source = "chat" if _is_general_chat(text) else "agent"
         try:
-            answer = await _agent_answer(text, staff, http_json)
+            answer = (await _friendly_chat(text, staff, http_json) if source == "chat"
+                      else await _agent_answer(text, staff, http_json))
         except Exception as exc:
-            log.warning("LUMI Agent reasoning failure: %s", type(exc).__name__)
-            answer = "AI Agent tạm thời không xử lý được câu hỏi. Bạn vẫn có thể dùng TRONG, CV, HETHAN và HELP."
+            info = await _save_ai_error(exc, source)
+            answer = _ai_unavailable_message(info)
     # Context contains only redacted short snippets, TTL limited.
     if not _external_fresh_question(text) and len(text) <= 800 and not re.search(r"\b(?:LK)\s+[A-Fa-f0-9]{12}\b", text, re.I):
         try:
             await ops._db.zalo_agent_context.update_one(
-                {"_id": f"{staff['oa_id']}:{staff['zalo_user_id']}"},
+                {"_id": _conversation_key(staff)},
                 {"$set": {"last_user": _redact(text)[:300], "last_answer": _redact(answer)[:350],
                           "expires_at": ops._now() + timedelta(minutes=30)}}, upsert=True)
         except Exception:
@@ -604,6 +783,8 @@ async def _remove_knowledge(knowledge_id: str):
 
 def initialize(router, owner_dependency):
     deps = [Depends(owner_dependency)]
+    router.add_api_route("/agent/diagnostics", _agent_diagnostics, methods=["GET"], dependencies=deps, tags=["LUMI Agent"])
+    router.add_api_route("/agent/test-openai", _agent_test_openai, methods=["POST"], dependencies=deps, tags=["LUMI Agent"])
     router.add_api_route("/agent/aliases", _aliases, methods=["GET"], dependencies=deps, tags=["LUMI Agent"])
     router.add_api_route("/agent/aliases", _add_alias, methods=["POST"], dependencies=deps, tags=["LUMI Agent"])
     router.add_api_route("/agent/aliases/{alias}", _remove_alias, methods=["DELETE"], dependencies=deps, tags=["LUMI Agent"])

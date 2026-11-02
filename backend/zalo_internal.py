@@ -90,8 +90,11 @@ async def _reply(oa_id, user_id, text, send, get_token):
         # Report only timing, never access tokens or message contents.
         import zalo_integration
         zalo_integration.record_perf("zalo_send_ms", round((time.perf_counter() - begin) * 1000))
+    group_id = zalo_integration.current_group_id()
     await _db.zalo_messages.insert_one({
-        "chat_id": f"{oa_id}:{user_id}", "role": "assistant", "text": message,
+        "chat_id": (f"{oa_id}:gmf:{group_id}:{user_id}"
+                    if group_id else f"{oa_id}:{user_id}"),
+        "role": "assistant", "text": message,
         "created_at": _now(),
     })
     return "internal_replied"
@@ -520,6 +523,16 @@ async def process(event, send, get_token, http_json, result_text):
         return None
     oa_id, user_id, text = event["oa_id"], event["user_id"], event["text"].strip()
     staff = await _staff_of_zalo(oa_id, user_id)
+    if event.get("group_id"):
+        # Only the Agent supports per-group pending confirmations and context.
+        # Do not let legacy command mode confirm a private-chat operation.
+        if not _enabled("ZALO_AGENT_ENABLED"):
+            return "skipped"
+        # Never link a Zalo identity via a group. A group question is served
+        # only for a Zalo user already linked by private chat to LUMI MANAGER.
+        if not staff:
+            return "skipped"
+        staff = {**staff, "group_id": str(event["group_id"])}
     link = re.fullmatch(r"\s*(?:LK|LIEN\s*KET|LIENKET)\s+([A-Fa-f0-9]{12})\s*", text, re.I)
     if not staff:
         if link:

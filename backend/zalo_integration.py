@@ -34,6 +34,7 @@ router = APIRouter(prefix="/zalo", tags=["Zalo OA"])
 OAUTH_URL = "https://oauth.zaloapp.com/v4/oa/permission"
 TOKEN_URL = "https://oauth.zaloapp.com/v4/oa/access_token"
 SEND_URL = "https://openapi.zalo.me/v3.0/oa/message/cs"
+GROUP_SEND_URL = "https://openapi.zalo.me/v3.0/oa/group/message"
 OPENAI_URL = "https://api.openai.com/v1/responses"
 
 _db = None
@@ -47,6 +48,7 @@ _perf_context = contextvars.ContextVar("zalo_event_performance", default=None)
 # Durable outbound idempotency: one send *attempt* per verified inbound event.
 # This is separate from request deduplication at the webhook.
 _event_context = contextvars.ContextVar("zalo_inbound_event_id", default=None)
+_group_context = contextvars.ContextVar("zalo_group_id", default=None)
 
 
 class OutboundAlreadyAttempted(RuntimeError):
@@ -286,6 +288,39 @@ def _send_message(access_token: str, user_id: str, message: str) -> dict:
     return result
 
 
+
+def current_group_id() -> str:
+    """GMF group for current inbound event; None during ordinary 1:1 chat."""
+    return _group_context.get()
+
+
+def _group_mention_text(text: str, oa_id: str) -> Optional[str]:
+    """Zalo GMF webhook encodes OA mentions as [@<oa_id>].
+
+    Do not trigger on plain OA names: normal conversation in groups must be ignored.
+    """
+    pattern = re.compile(r"\[@\s*" + re.escape(oa_id) + r"\s*\]")
+    if not pattern.search(text or ""):
+        return None
+    clean = pattern.sub(" ", text).strip()
+    return clean[:3000] or "Xin chào LUMI AI!"
+
+
+def _send_group_message(access_token: str, group_id: str, message: str) -> dict:
+    """Official GMF group send API, not the 1:1 consultation-message API."""
+    proof = _zalo_appsecret_proof(access_token)
+    result = _http_json(GROUP_SEND_URL, {
+        "recipient": {"group_id": group_id},
+        "message": {"text": message[:2000]},
+    }, {"access_token": access_token, "appsecret_proof": proof,
+        "Content-Type": "application/json"}, timeout=20)
+    if result.get("error") not in (None, 0, "0"):
+        code = str(result.get("error"))[:20]
+        log.warning("Zalo GMF outbound send rejected: error_code=%s", code)
+        raise RuntimeError(f"Zalo từ chối gửi tin nhóm (mã {code})")
+    return result
+
+
 async def send_reply_once(access_token: str, user_id: str, message: str, send_func=None) -> dict:
     """At-most-once outbound request per inbound webhook event, across workers.
 
@@ -352,9 +387,16 @@ async def _available_rooms() -> list:
 async def _process_event(event: dict):
     # Staff-only assistant is evaluated first, even when public-facing AI is off.
     # Any linked staff member is routed through permission-checked internal commands.
+    group_id = str(event.get("group_id") or "")
+    # Authorized GMF events use exactly the same staff/Agent policies as 1:1,
+    # but the reply goes back to the group instead of to the staff member.
+    sender = (lambda token, _uid, content: _send_group_message(token, group_id, content)) if group_id else _send_message
     internal_result = await zalo_internal.process(
-        event, _send_message, _access_token, _http_json, _result_text,
+        event, sender, _access_token, _http_json, _result_text,
     )
+    # No public assistant or direct-message handoff inside groups.
+    if group_id:
+        return internal_result if internal_result is not None else "skipped"
     if internal_result is not None:
         return internal_result
     user_id = event["user_id"]
@@ -438,6 +480,7 @@ async def _process_claimed_event_inlock(event: dict):
         }
         token = _perf_context.set(perf)
         event_token = _event_context.set(event["_id"])
+        group_token = _group_context.set(event.get("group_id"))
         try:
             try:
                 result = await _process_event(event)
@@ -484,6 +527,7 @@ async def _process_claimed_event_inlock(event: dict):
                     {"_id": event["_id"]}, {"$set": update, "$unset": {"lease_until": ""}},
                 )
         finally:
+            _group_context.reset(group_token)
             _event_context.reset(event_token)
             _perf_context.reset(token)
 
@@ -606,6 +650,8 @@ def initialize(db, owner_dependency):
     router.add_api_route("/status", _status, methods=["GET"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/connect", _connect, methods=["POST"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/settings", _settings, methods=["PATCH"], dependencies=[Depends(owner_dependency)])
+    router.add_api_route("/gmf/groups", _gmf_groups, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["Zalo GMF Groups"])
+    router.add_api_route("/gmf/groups/{group_id}", _gmf_update_group, methods=["PATCH"], dependencies=[Depends(owner_dependency)], tags=["Zalo GMF Groups"])
     router.add_api_route("/diagnostics", _diagnostics, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["Zalo Diagnostics"])
     router.add_api_route("/diagnostics/test-send", _diagnostic_test_send, methods=["POST"], dependencies=[Depends(owner_dependency)], tags=["Zalo Diagnostics"])
     router.add_api_route("/chats", _chats, methods=["GET"], dependencies=[Depends(owner_dependency)])
@@ -700,6 +746,34 @@ async def webhook_setup_probe():
     return {"ok": True, "setup_only": True}
 
 
+class GMFGroupUpdate(BaseModel):
+    enabled: bool
+
+
+async def _gmf_groups():
+    """Owner can discover signed-webhook GMF groups and approve each one."""
+    oa_id = _cfg("ZALO_OA_ID", required=True)
+    records = await _db.zalo_gmf_groups.find(
+        {"oa_id": oa_id}, {"_id": 0, "oa_id": 1, "group_id": 1,
+                             "enabled": 1, "last_seen": 1}
+    ).sort("last_seen", -1).limit(100).to_list(100)
+    return {"group_feature_enabled": _cfg("ZALO_GMF_ENABLED").lower() == "true",
+            "groups": records}
+
+
+async def _gmf_update_group(group_id: str, data: GMFGroupUpdate):
+    oa_id = _cfg("ZALO_OA_ID", required=True)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", group_id):
+        raise HTTPException(400, "group_id không hợp lệ")
+    res = await _db.zalo_gmf_groups.update_one(
+        {"_id": f"{oa_id}:{group_id}", "oa_id": oa_id, "group_id": group_id},
+        {"$set": {"enabled": data.enabled, "updated_at": _utc()}}
+    )
+    if not res.matched_count:
+        raise HTTPException(404, "Nhóm chưa có sự kiện webhook đã xác thực từ Zalo")
+    return {"group_id": group_id, "enabled": data.enabled}
+
+
 @router.post("/webhook")
 async def webhook(request: Request):
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
@@ -736,7 +810,7 @@ async def webhook(request: Request):
     # this integration should be routed into its customer/chat collections.
     # A signed Zalo connectivity check or an unrelated event is acknowledged,
     # never processed, and cannot trigger the bot.
-    actionable_events = {"user_send_text", "oa_send_text", "user_withdraw"}
+    actionable_events = {"user_send_text", "oa_send_text", "user_withdraw", "user_send_group_text"}
     if event not in actionable_events:
         log.info("Zalo verified event ignored: event=%s", event[:80])
         return {"ok": True, "ignored": "unsupported_event"}
@@ -745,7 +819,10 @@ async def webhook(request: Request):
     # user_send_text: recipient.id is the OA
     # oa_send_text:   sender.id is the OA (recipient.id is the USER)
     # user_withdraw:  top-level oa_id is the OA
-    if event == "user_send_text":
+    if event == "user_send_group_text":
+        # GMF recipient.id is GROUP ID, not OA ID. OA is top-level oa_id.
+        oa_id = str(data.get("oa_id") or "").strip()
+    elif event == "user_send_text":
         oa_id = str((data.get("recipient") or {}).get("id") or data.get("oa_id") or "").strip()
     elif event == "oa_send_text":
         oa_id = str((data.get("sender") or {}).get("id") or data.get("oa_id") or "").strip()
@@ -781,6 +858,13 @@ async def webhook(request: Request):
             chat_id = f"{oa_id}:{user_id}"
             await _db.zalo_messages.delete_many({"chat_id": chat_id})
             await _db.zalo_chats.delete_one({"_id": chat_id})
+            # Erase group chat messages and short AI context belonging to this
+            # Zalo identity too (privacy withdrawal).
+            user_tail = re.escape(user_id)
+            oa_prefix = re.escape(oa_id)
+            await _db.zalo_messages.delete_many({"chat_id": {"$regex": rf"^{oa_prefix}:gmf:.*:{user_tail}$"}})
+            await _db.zalo_agent_context.delete_many({"_id": {"$regex": rf"^{oa_prefix}:{user_tail}:gmf:"}})
+            await _db.zalo_internal_pending.delete_many({"_id": {"$regex": rf"^{oa_prefix}:{user_tail}:gmf:"}})
             await _db.zalo_events.delete_many({"oa_id": oa_id, "user_id": user_id})
         return {"ok": True}
     if event == "oa_send_text" and (data.get("sender") or {}).get("admin_id"):
@@ -791,12 +875,37 @@ async def webhook(request: Request):
                 {"$set": {"mode": "human", "handoff_at": _utc(), "last_activity": _utc()}}, upsert=True,
             )
         return {"ok": True}
-    if event != "user_send_text" or not sender:
+    is_group = event == "user_send_group_text"
+    group_id = str((data.get("recipient") or {}).get("id") or "").strip() if is_group else ""
+    if is_group:
+        if not group_id or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", group_id):
+            return {"ok": True, "ignored": "invalid_group_id"}
+        # Store only metadata, not group messages, to allow Owner to approve GMF.
+        group_doc_id = f"{oa_id}:{group_id}"
+        await _db.zalo_gmf_groups.update_one({"_id": group_doc_id},
+            {"$set": {"last_seen": _utc()}, "$setOnInsert": {
+                "oa_id": oa_id, "group_id": group_id, "enabled": False,
+                "created_at": _utc()}}, upsert=True)
+        if _cfg("ZALO_GMF_ENABLED").lower() != "true":
+            return {"ok": True, "ignored": "gmf_disabled"}
+        approved = await _db.zalo_gmf_groups.find_one(
+            {"_id": group_doc_id, "enabled": True}, {"_id": 1})
+        if not approved:
+            return {"ok": True, "ignored": "gmf_not_approved"}
+        mentioned = _group_mention_text(_extract_text(data), oa_id)
+        if mentioned is None:
+            return {"ok": True, "ignored": "gmf_not_mentioned"}
+        text = mentioned
+        # Do not allow invite code linking in a public group.
+        if re.fullmatch(r"\s*(?:LK|LIEN\s*KET|LIENKET)\s+[A-Fa-f0-9]{12}\s*", text, re.I):
+            return {"ok": True, "ignored": "link_must_be_private"}
+    else:
+        text = _extract_text(data)
+    if event not in {"user_send_text", "user_send_group_text"} or not sender:
         return {"ok": True, "ignored": True}
-    text = _extract_text(data)
     if not text:
         return {"ok": True, "ignored": True}
-    message_id = str((data.get("message") or {}).get("msg_id") or "")
+    message_id = str((data.get("message") or {}).get("msg_id") or (data.get("message") or {}).get("message_id") or "")
     if message_id:
         fingerprint = f"msg:{message_id}"
     else:
@@ -805,19 +914,22 @@ async def webhook(request: Request):
         # by text alone, since employees may intentionally repeat questions.
         fingerprint = (f"time:{event_ts}:text:{text}" if event_ts
                        else json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
-    event_id = hashlib.sha256(f"{oa_id}:{sender}:{fingerprint}".encode()).hexdigest()
+    identity = f"{oa_id}:{group_id}:{sender}:{fingerprint}" if is_group else f"{oa_id}:{sender}:{fingerprint}"
+    event_id = hashlib.sha256(identity.encode()).hexdigest()
     result = await _db.zalo_events.update_one({"_id": event_id}, {"$setOnInsert": {
         "oa_id": oa_id, "user_id": sender, "text": text,
+        "group_id": group_id if is_group else None,
         "created_at": _utc(), "status": "queued", "attempts": 0,
     }}, upsert=True)
     if result.upserted_id:
-        chat_id = f"{oa_id}:{sender}"
-        await _db.zalo_chats.update_one(
-            {"_id": chat_id},
-            {"$set": {"last_activity": _utc(), "last_message": text[:300]},
-             "$setOnInsert": {"mode": "bot", "user_id": sender, "oa_id": oa_id}},
-            upsert=True,
-        )
+        chat_id = f"{oa_id}:gmf:{group_id}:{sender}" if is_group else f"{oa_id}:{sender}"
+        if not is_group:
+            await _db.zalo_chats.update_one(
+                {"_id": chat_id},
+                {"$set": {"last_activity": _utc(), "last_message": text[:300]},
+                 "$setOnInsert": {"mode": "bot", "user_id": sender, "oa_id": oa_id}},
+                upsert=True,
+            )
         await _db.zalo_messages.insert_one({
             "chat_id": chat_id, "role": "user", "text": text, "created_at": _utc(),
         })
