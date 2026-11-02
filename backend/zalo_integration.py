@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from pymongo import ReturnDocument
+import zalo_internal
 
 log = logging.getLogger("lumi.zalo")
 router = APIRouter(prefix="/zalo", tags=["Zalo OA"])
@@ -38,6 +39,7 @@ _db = None
 _owner_dep = None
 _worker = None
 _maintenance_worker = None
+_internal_reminder_worker = None
 _refresh_lock = asyncio.Lock()
 
 
@@ -255,6 +257,13 @@ async def _available_rooms() -> list:
 
 
 async def _process_event(event: dict):
+    # Staff-only assistant is evaluated first, even when public-facing AI is off.
+    # Any linked staff member is routed through permission-checked internal commands.
+    internal_result = await zalo_internal.process(
+        event, _send_message, _access_token, _http_json, _result_text,
+    )
+    if internal_result is not None:
+        return internal_result
     user_id = event["user_id"]
     oa_id = event["oa_id"]
     message = event["text"]
@@ -361,7 +370,8 @@ async def _maintain_token():
 
 
 async def start_worker():
-    global _worker, _maintenance_worker
+    global _worker, _maintenance_worker, _internal_reminder_worker
+    await zalo_internal.setup_indexes()
     await _db.zalo_oauth_states.create_index("expires_at", expireAfterSeconds=0)
     await _db.zalo_events.create_index([("status", 1), ("created_at", 1)])
     await _db.zalo_events.create_index("created_at", expireAfterSeconds=30 * 86400)
@@ -372,11 +382,16 @@ async def start_worker():
         _worker = asyncio.create_task(_run_worker(), name="zalo-oa-worker")
     if _maintenance_worker is None or _maintenance_worker.done():
         _maintenance_worker = asyncio.create_task(_maintain_token(), name="zalo-token-maintenance")
+    if _internal_reminder_worker is None or _internal_reminder_worker.done():
+        _internal_reminder_worker = asyncio.create_task(
+            zalo_internal.reminder_loop(_send_message, _access_token),
+            name="zalo-internal-reminders",
+        )
 
 
 async def stop_worker():
-    global _worker, _maintenance_worker
-    for task in (_worker, _maintenance_worker):
+    global _worker, _maintenance_worker, _internal_reminder_worker
+    for task in (_worker, _maintenance_worker, _internal_reminder_worker):
         if task:
             task.cancel()
             try:
@@ -385,12 +400,14 @@ async def stop_worker():
                 pass
     _worker = None
     _maintenance_worker = None
+    _internal_reminder_worker = None
 
 
 def initialize(db, owner_dependency):
     global _db, _owner_dep
     _db = db
     _owner_dep = owner_dependency
+    zalo_internal.initialize(db, router, owner_dependency)
     # Use secured dependencies added at registration time, not on public OAuth callback.
     router.add_api_route("/status", _status, methods=["GET"], dependencies=[Depends(owner_dependency)])
     router.add_api_route("/connect", _connect, methods=["POST"], dependencies=[Depends(owner_dependency)])
