@@ -518,10 +518,42 @@ async def webhook(request: Request):
             bool(data.get("timestamp")),
         )
         raise HTTPException(401, "X-ZEvent-Signature không hợp lệ")
-    oa_id = str(data.get("oa_id") or (data.get("recipient") or {}).get("id") or "")
+    event = str(data.get("event_name") or "").strip()
+    # A verified webhook can include many event types. Only events consumed by
+    # this integration should be routed into its customer/chat collections.
+    # A signed Zalo connectivity check or an unrelated event is acknowledged,
+    # never processed, and cannot trigger the bot.
+    actionable_events = {"user_send_text", "oa_send_text", "user_withdraw"}
+    if event not in actionable_events:
+        log.info("Zalo verified event ignored: event=%s", event[:80])
+        return {"ok": True, "ignored": "unsupported_event"}
+
+    # OA identity depends on event direction, per Zalo's webhook schema:
+    # user_send_text: recipient.id is the OA
+    # oa_send_text:   sender.id is the OA (recipient.id is the USER)
+    # user_withdraw:  top-level oa_id is the OA
+    if event == "user_send_text":
+        oa_id = str((data.get("recipient") or {}).get("id") or data.get("oa_id") or "").strip()
+    elif event == "oa_send_text":
+        oa_id = str((data.get("sender") or {}).get("id") or data.get("oa_id") or "").strip()
+    else:
+        oa_id = str(data.get("oa_id") or "").strip()
+
+    # Some signed verification events may have event_name but no OA identity.
+    # Do not process these incomplete events. Acknowledge to avoid blocking
+    # Zalo's URL check; customer messages without an OA cannot enter our DB.
+    if not oa_id:
+        log.warning("Zalo verified event ignored: missing_oa_id, event=%s", event[:80])
+        return {"ok": True, "ignored": "missing_oa_id"}
     if oa_id != _cfg("ZALO_OA_ID"):
-        raise HTTPException(403, "Webhook sai OA")
-    event = str(data.get("event_name") or "")
+        log.warning(
+            "Zalo webhook OA mismatch: event=%s, expected_oa_configured=%s, "
+            "top_level_oa_present=%s, sender_id_present=%s, recipient_id_present=%s",
+            event[:80], bool(_cfg("ZALO_OA_ID")), bool(data.get("oa_id")),
+            bool((data.get("sender") or {}).get("id")),
+            bool((data.get("recipient") or {}).get("id")),
+        )
+        raise HTTPException(403, "Webhook sai OA: kiểm tra ZALO_OA_ID trên Render")
     sender = str((data.get("sender") or {}).get("id") or "")
     if event == "user_withdraw":
         user_id = str(data.get("user_id") or "")
