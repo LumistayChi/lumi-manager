@@ -15,8 +15,6 @@ import unicodedata
 import uuid
 from datetime import datetime, date, timedelta, timezone
 from zoneinfo import ZoneInfo
-from pymongo import ReturnDocument
-
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
@@ -141,7 +139,18 @@ async def _resolve_property(text, staff):
     properties = await _properties(staff)
     if not text.strip() and len(properties) == 1:
         return properties[0], None
+    needle = re.sub(r"^(?:nha|toanha|toa|coso)", "", _norm(text))
     prop, reason = _property_match(text, properties)
+    if not prop and needle != _norm(text):
+        prop, reason = _property_match(needle, properties)
+    if not prop and _enabled("ZALO_AGENT_ENABLED"):
+        # Owner-approved aliases only, and STILL intersect with scoped properties.
+        for alias_key in dict.fromkeys((_norm(text), needle)):
+            match = await _db.zalo_agent_aliases.find_one({"_id": alias_key})
+            if match:
+                prop = next((p for p in properties if p["id"] == match.get("property_id")), None)
+                reason = "ok" if prop else "not_found"
+                break
     if not prop:
         names = ", ".join(p.get("name", "") for p in properties[:10])
         return None, f"Không xác định được tòa nhà ({reason}). Các nhà được phép: {names or 'chưa được phân quyền'}."
@@ -481,6 +490,10 @@ async def process(event, send, get_token, http_json, result_text):
             return await _link(oa_id, user_id, link.group(1), send, get_token)
         # Public customers are never granted internal room/contract/task access.
         return "skipped" if _enabled("ZALO_INTERNAL_ONLY", "false") else None
+    if _enabled("ZALO_AGENT_ENABLED"):
+        # Agent path owns reads and stages all writes for explicit confirmation.
+        import zalo_agent
+        return await zalo_agent.handle(event, staff, send, get_token, http_json)
     upper = text.upper().strip()
     if upper in {"HELP", "MENU", "?", "TROGIUP", "TRỢ GIÚP"}:
         answer = _help()
@@ -616,6 +629,8 @@ async def process(event, send, get_token, http_json, result_text):
 def initialize(db, router, owner_dependency):
     global _db
     _db = db
+    import zalo_agent
+    zalo_agent.initialize(router, owner_dependency)
     router.add_api_route("/internal/invites", _create_invite_api, methods=["POST"], dependencies=[Depends(owner_dependency)], tags=["LUMI Internal"])
     router.add_api_route("/internal/staff", _staff_api, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["LUMI Internal"])
     router.add_api_route("/internal/tasks", _tasks_api, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["LUMI Internal"])
@@ -685,6 +700,8 @@ async def setup_indexes():
     await _db.zalo_internal_pending.create_index("expires_at", expireAfterSeconds=0)
     await _db.zalo_internal_context.create_index("expires_at", expireAfterSeconds=0)
     await _db.zalo_internal_alerts.create_index([("oa_id", 1), ("created_at", -1)])
+    import zalo_agent
+    await zalo_agent.setup_indexes()
 
 
 async def reminder_loop(send, get_token):
