@@ -473,6 +473,20 @@ async def callback(code: Optional[str] = None, state: Optional[str] = None, oa_i
     return "<html><head><meta charset='utf-8'></head><body><h2>✅ LUMI MANAGER đã kết nối Zalo OA.</h2><p>Quay lại LUMI MANAGER để kiểm tra trạng thái. AI vẫn tắt mặc định.</p></body></html>"
 
 
+@router.post("/webhook-setup", include_in_schema=False)
+async def webhook_setup_probe():
+    """Temporary HTTP 200 check to reveal OA Secret Key in Zalo Developer.
+
+    Do not process or store webhook events here. This endpoint must NEVER be
+    used as the permanent Webhook URL. Disable after initial setup.
+    """
+    setup_mode = os.environ.get("ZALO_WEBHOOK_SETUP_MODE", "").strip().lower()
+    if setup_mode != "true":
+        raise HTTPException(status_code=404, detail="Setup endpoint disabled")
+    log.info("Zalo temporary webhook setup check acknowledged; no events processed")
+    return {"ok": True, "setup_only": True}
+
+
 @router.post("/webhook")
 async def webhook(request: Request):
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
