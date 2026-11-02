@@ -546,14 +546,21 @@ async def webhook(request: Request):
         log.warning("Zalo verified event ignored: missing_oa_id, event=%s", event[:80])
         return {"ok": True, "ignored": "missing_oa_id"}
     if oa_id != _cfg("ZALO_OA_ID"):
+        # A *signed* Zalo URL-verification request can contain a sample event.
+        # Acknowledge a foreign-OA event without processing it. This is NOT a
+        # bypass: invalid signatures were rejected above, and no foreign event
+        # is persisted, queued, sent to OpenAI or sent back to Zalo.
+        expected_oa = _cfg("ZALO_OA_ID")
         log.warning(
-            "Zalo webhook OA mismatch: event=%s, expected_oa_configured=%s, "
-            "top_level_oa_present=%s, sender_id_present=%s, recipient_id_present=%s",
-            event[:80], bool(_cfg("ZALO_OA_ID")), bool(data.get("oa_id")),
-            bool((data.get("sender") or {}).get("id")),
-            bool((data.get("recipient") or {}).get("id")),
+            "Zalo signed event ignored due to OA mismatch: event=%s, "
+            "configured_oa_last4=%s, received_oa_last4=%s, "
+            "has_message_text=%s, has_message_id=%s",
+            event[:80], expected_oa[-4:] if expected_oa else "none",
+            oa_id[-4:] if oa_id else "none",
+            bool((data.get("message") or {}).get("text")),
+            bool((data.get("message") or {}).get("msg_id")),
         )
-        raise HTTPException(403, "Webhook sai OA: kiểm tra ZALO_OA_ID trên Render")
+        return {"ok": True, "ignored": "oa_mismatch"}
     sender = str((data.get("sender") or {}).get("id") or "")
     if event == "user_withdraw":
         user_id = str(data.get("user_id") or "")
