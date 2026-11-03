@@ -131,6 +131,17 @@ async def _properties(staff):
     return await _db.properties.find(query, {"_id": 0, "id": 1, "name": 1, "address": 1}).to_list(1000)
 
 
+def _house_initials(name):
+    """Generate an *unambiguous* street abbreviation from an authorized house.
+
+    E.g. "29/75 Đoàn Thị Điểm" -> "dtd". Never resolve against
+    properties that the current staff account is not allowed to see.
+    """
+    street = re.sub(r"^\s*\d+(?:[/-]\d+)*\s*", "", str(name or ""))
+    tokens = re.findall(r"[A-Za-zÀ-ỹĐđ]+", street, flags=re.UNICODE)
+    return "".join(_norm(token)[:1] for token in tokens if _norm(token))
+
+
 def _property_match(text, properties):
     needle = _norm(text)
     if not needle:
@@ -140,10 +151,19 @@ def _property_match(text, properties):
         return exact[0], "ok"
     if len(exact) > 1:
         return None, "ambiguous"
-    matches = [p for p in properties if needle in _norm(p.get("name")) or _norm(p.get("name")) in needle]
+    # Match normalized names/addresses, but don't match a 1-2 character substring
+    # against every street. Short abbreviations must be unique initialisms.
+    matches = [p for p in properties if len(needle) >= 3 and
+               (needle in _norm(p.get("name")) or _norm(p.get("name")) in needle)]
     if len(matches) == 1:
         return matches[0], "ok"
-    return None, "ambiguous" if matches else "not_found"
+    if len(matches) > 1:
+        return None, "ambiguous"
+    abbreviations = [p for p in properties if len(needle) >= 2 and
+                     _house_initials(p.get("name")) == needle]
+    if len(abbreviations) == 1:
+        return abbreviations[0], "ok"
+    return None, "ambiguous" if abbreviations else "not_found"
 
 
 async def _resolve_property(text, staff, properties=None):
@@ -170,8 +190,17 @@ async def _resolve_property(text, staff, properties=None):
     return prop, None
 
 
+def _is_common_area(room_text):
+    """Common/shared spaces are valid task locations, NOT missing room IDs."""
+    value = _norm(room_text)
+    return value in {
+        "", "-", "khong", "khuvucchung", "khuchung", "khuvuccongcong",
+        "khonggianchung", "kvc", "commonarea", "sharedarea",
+    }
+
+
 async def _resolve_room(prop, room_text):
-    if room_text.strip() in {"-", "khong", "không", ""}:
+    if _is_common_area(room_text):
         return None, None
     rooms = await _db.rooms.find({"property_id": prop["id"], "status": {"$ne": "inactive"}},
                                  {"_id": 0, "id": 1, "room_name": 1}).to_list(1000)

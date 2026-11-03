@@ -94,7 +94,7 @@ TOOL_DEFS = [
     _tool("get_expiring_contracts", "Phòng có hợp đồng sắp hết hạn; không trả thông tin khách thuê", {"house": STR, "days": INT}),
     _tool("search_company_knowledge", "Tìm chính sách, SOP, thuật ngữ đã được chủ LUMI phê duyệt trong kho kiến thức", {"query": STR}),
     # Only exposed to Owner; raw discussion is NEVER eligible for Manager access.
-    _tool("prepare_task", "ĐỀ XUẤT tạo công việc/sự cố; chỉ tạo bản nháp chờ người dùng xác nhận", {"house": STR, "room": STR, "description": STR}),
+    _tool("prepare_task", "ĐỀ XUẤT tạo công việc; không ghi ngay, phải chờ ĐỒNG Ý. Nếu phòng là khu vực chung, truyền room='-'. Giữ nguyên tên nhà số dạng 29/75 (địa chỉ, KHÔNG là phép chia).", {"house": STR, "room": STR, "description": STR}),
     _tool("prepare_task_update", "ĐỀ XUẤT cập nhật công việc; chỉ tạo bản nháp chờ xác nhận", {"code": STR, "status": {"type": "string", "enum": ["in_progress", "resolved"]}}),
 ]
 ALIAS_TOOL = _tool("prepare_property_alias", "Owner đề xuất ghi nhớ tên viết tắt của một nhà; chỉ lưu sau xác nhận", {"house": STR, "alias": STR})
@@ -414,12 +414,66 @@ async def _stage(staff, kind, fields):
     return "Nhắn ĐỒNG Ý để thực hiện, hoặc HỦY để bỏ qua (hiệu lực 10 phút)."
 
 
+async def _remember_task_house(staff, house, room, description):
+    """Persist the specific task while asking for a missing/unknown house.
+
+    This does not create any work item and cannot escape staff property scope.
+    Stored separately from confirmation drafts, so ĐỒNG Ý cannot create it.
+    """
+    key = _conversation_key(staff)
+    await ops._db.zalo_agent_clarifications.update_one(
+        {"_id": key},
+        {"$set": {"kind": "task_house", "lumi_user_id": staff["id"],
+                  "house_hint": str(house or "")[:100],
+                  "room": str(room or "")[:100],
+                  "description": str(description or "")[:1500],
+                  "expires_at": ops._now() + timedelta(minutes=10)}},
+        upsert=True)
+    names = ", ".join(p.get("name", "") for p in (await ops._properties(staff))[:10])
+    return ("Tôi đã giữ lại nội dung công việc nhưng chưa xác định được nhà. "
+            "Bạn trả lời tên nhà hoặc mã viết tắt để tôi tiếp tục tạo bản nháp. "
+            "Ví dụ: 29/75 Đoàn Thị Điểm (ĐTĐ). "
+            f"Các nhà bạn được phép quản lý: {names}. "
+            "Nhắn HỦY để bỏ qua.")[:1850]
+
+
+async def _continue_task_house(staff, message):
+    """Handle next-turn address answers *before* general chat/LLM/web routing.
+
+    Return None when no clarification is pending, otherwise a message.
+    """
+    key = _conversation_key(staff)
+    pending = await ops._db.zalo_agent_clarifications.find_one(
+        {"_id": key, "kind": "task_house", "lumi_user_id": staff["id"],
+         "expires_at": {"$gt": ops._now()}})
+    if not pending:
+        return None
+    # Only the exact owner of this chat / GMF author can use the pending draft.
+    prop, err = await ops._resolve_property(message, staff)
+    if err:
+        # Do not divert an unrelated command into a new task.
+        if re.match(r"^(?:CV|TRONG|HETHAN|HELP|BAO|BÁO)\b", message, re.I):
+            return None
+        return ("Tôi vẫn đang chờ tên nhà cho công việc: "
+                f"{pending.get('description', '')[:150]}. "
+                "Vui lòng chọn một nhà trong danh sách hoặc nhắn HỦY.")
+    # Claim the clarification once. The write still requires a separate ĐỒNG Ý.
+    claimed = await ops._db.zalo_agent_clarifications.find_one_and_delete(
+        {"_id": key, "kind": "task_house", "lumi_user_id": staff["id"],
+         "expires_at": {"$gt": ops._now()}})
+    if not claimed:
+        return "Yêu cầu vừa được xử lý hoặc đã hết hạn. Bạn hãy gửi lại nội dung công việc."
+    return await _prepare_task(staff, prop["id"],
+                               claimed.get("room", ""), claimed.get("description", ""))
+
+
 async def _prepare_task(staff, house, room, desc):
     desc = str(desc or "").strip()[:1501]
     if not desc or len(desc) > 1500:
         return "Vui lòng mô tả sự cố (tối đa 1500 ký tự)."
     prop, err = await ops._resolve_property(str(house or ""), staff)
-    if err: return err
+    if err:
+        return await _remember_task_house(staff, house, room, desc)
     room, err = await ops._resolve_room(prop, str(room or ""))
     if err: return err
     label = room.get("room_name") if room else "-"
@@ -618,6 +672,9 @@ async def _agent_answer(question, staff, http_json):
         "Nếu không có chính sách trong KB, nêu đó là gợi ý chung, không phải chính sách chính thức. "
         "Nếu hỏi dữ liệu ngoài quyền xem, nói rõ không có quyền; không tìm nguồn web để vượt quyền. "
         "Khi gặp tên nhà viết tắt, hãy truyền nguyên cụm cho công cụ để hệ thống giải quyết alias. "
+        "Địa chỉ dạng 29/75 là số nhà, không bao giờ là phép chia nếu ngữ cảnh có nhà/tòa nhà. "
+        "Khu vực chung không phải số phòng; khi tạo việc khu vực chung, dùng room='-'. "
+        "Nếu thiếu nhà, hỏi đúng nhà và giữ nguyên mô tả công việc qua lượt trả lời tiếp theo. "
         "Chỉ gọi tối đa các công cụ thiết yếu. Nếu đã nhận bản nháp chờ xác nhận, nhắc người dùng ĐỒNG Ý/HỦY. "
         f"Ngày giờ Việt Nam: {datetime.now(ops.VN).strftime('%d/%m/%Y %H:%M')}. "
         + context
@@ -705,7 +762,11 @@ async def handle(event, staff, send, get_token, http_json):
         return await ops._reply(event["oa_id"], event["user_id"], await _confirm(staff), send, get_token)
     if upper in {"huy", "huy bo", "cancel"}:
         await ops._db.zalo_internal_pending.delete_one({"_id": _conversation_key(staff), "lumi_user_id": staff["id"]})
+        await ops._db.zalo_agent_clarifications.delete_one({"_id": _conversation_key(staff), "lumi_user_id": staff["id"]})
         return await ops._reply(event["oa_id"], event["user_id"], "Đã hủy yêu cầu chờ xác nhận.", send, get_token)
+    followup = await _continue_task_house(staff, text)
+    if followup is not None:
+        return await ops._reply(event["oa_id"], event["user_id"], followup, send, get_token)
     if upper in {"help", "menu", "?", "tro giup"}:
         answer = ops._help() + "\n• AI Agent: có thể hỏi tự nhiên và dạy tên nhà bằng câu 'nhớ 86 TQD là nhà 86/1 Thích Quảng Đức' (Owner xác nhận)."
     elif re.match(r"^(?:BAO|BÁO)\s+", text, re.I):
@@ -819,4 +880,5 @@ async def setup_indexes():
     await ops._db.zalo_agent_knowledge.create_index([("active", 1), ("category", 1)])
     await ops._db.zalo_agent_knowledge.create_index("id", unique=True)
     await ops._db.zalo_agent_context.create_index("expires_at", expireAfterSeconds=0)
+    await ops._db.zalo_agent_clarifications.create_index("expires_at", expireAfterSeconds=0)
     await ops._db.zalo_agent_web_quota.create_index("created_at", expireAfterSeconds=60 * 60 * 24 * 7)
