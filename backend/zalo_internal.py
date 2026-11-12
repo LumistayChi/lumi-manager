@@ -266,96 +266,128 @@ async def _expiring(staff, days=30, house=""):
     return "\n".join(lines)[:1850]
 
 
+async def _resolve_task_target(house, staff, properties=None):
+    """Task locations include either rentals or registered task-only projects.
+
+    Crucially: projects never enter _properties and cannot be used for invoices,
+    rooms, contract queries or tenancy access.
+    """
+    props = properties if properties is not None else await _properties(staff)
+    prop, err = await _resolve_property(str(house or ""), staff, props)
+    if prop:
+        return "property", prop, None
+    import zalo_projects
+    project, reason = await zalo_projects.match(str(house or ""), staff)
+    if project:
+        return "project", project, None
+    if reason == "ambiguous":
+        return None, None, "Tên dự án chưa rõ, vui lòng nhập tên đầy đủ."
+    return None, None, (f"Không tìm thấy địa điểm '{house}' trong danh sách nhà cho thuê "
+                        "hoặc dự án được phân quyền. Owner có thể tạo dự án mới bằng "
+                        "lệnh: TẠO DỰ ÁN <tên địa điểm>." )
+
+
+async def _can_manage_task(staff, task):
+    if task.get("project_id"):
+        import zalo_projects
+        return await zalo_projects.allowed(staff, task["project_id"])
+    return _allows(staff, task.get("property_id"))
+
+
 async def _create_task(staff, house, room, description):
     if not description.strip() or len(description) > 1500:
         return "Nội dung sự cố phải có từ 1 đến 1500 ký tự."
-    prop, err = await _resolve_property(house, staff)
-    if err: return err
-    room_doc, err = await _resolve_room(prop, room)
-    if err: return err
+    target_type, target, err = await _resolve_task_target(house, staff)
+    if err:
+        return err
+    if target_type == "project":
+        # A project has free-form work locations, never pretend they are rental rooms.
+        room_name = "" if _is_common_area(room) else re.sub(r"\s+", " ", str(room)).strip()[:100]
+        room_id = None
+    else:
+        room_doc, err = await _resolve_room(target, room)
+        if err: return err
+        room_name = room_doc.get("room_name") if room_doc else ""
+        room_id = room_doc["id"] if room_doc else None
     code = "CV-" + uuid.uuid4().hex[:8].upper()
-    doc = {"_id": str(uuid.uuid4()), "code": code, "property_id": prop["id"],
-           "room_id": room_doc["id"] if room_doc else None, "room_name": room_doc.get("room_name") if room_doc else "",
+    doc = {"_id": str(uuid.uuid4()), "code": code,
+           "property_id": target["id"] if target_type == "property" else None,
+           "project_id": target["id"] if target_type == "project" else None,
+           "target_type": target_type,
+           "room_id": room_id, "room_name": room_name,
            "title": description.strip()[:120], "description": description.strip(),
            "status": "open", "priority": "urgent" if re.search(r"(cháy|rò điện|ngập|cấp cứu|chập điện)", description.lower()) else "normal",
            "created_by": staff["id"], "created_at": _now(), "updated_at": _now(), "updates": []}
     await _db.zalo_internal_tasks.insert_one(doc)
-    return (f"ĐÃ TẠO {code}\nNhà: {prop['name']}\nPhòng: {doc['room_name'] or 'Khu vực chung'}\n"
+    location_label = "Vị trí" if target_type == "project" else "Phòng"
+    header = "Dự án" if target_type == "project" else "Nhà"
+    return (f"ĐÃ TẠO {code}\n{header}: {target['name']}\n{location_label}: {room_name or 'Khu vực chung'}\n"
             f"Vấn đề: {doc['title']}\nTrạng thái: Chưa xử lý.\nGõ DANG {code} hoặc XONG {code} để cập nhật.")
 
 
 async def _task_list(staff, house=""):
-    """Group unfinished Zalo OA tasks by authorized property, then list its work.
-
-    One formatted result is shared by the CV command, AI Agent tool and group
-    mentions, so all three channels display the same property-first layout.
-    """
+    """Group pending work by rental house and task-only project, with RBAC."""
+    import zalo_projects
     props = await _properties(staff)
+    projects = await zalo_projects.visible(staff)
     if house.strip():
-        prop, err = await _resolve_property(house, staff, props)
-        if err:
-            return err
-        props = [prop]
-    if not props:
-        return "Bạn chưa được phân quyền tòa nhà nào."
-
-    ids = [p["id"] for p in props]
-    query = {"property_id": {"$in": ids}, "status": {"$in": ["open", "in_progress"]}}
+        kind, selected, err = await _resolve_task_target(house, staff, props)
+        if err: return err
+        props = [selected] if kind == "property" else []
+        projects = [selected] if kind == "project" else []
+    filters = []
+    if props:
+        filters.append({"property_id": {"$in": [p["id"] for p in props]}})
+    if projects:
+        filters.append({"project_id": {"$in": [p["id"] for p in projects]}})
+    if not filters:
+        return "Bạn chưa được phân quyền nhà hoặc dự án nào."
+    query = {"status": {"$in": ["open", "in_progress"]}, "$or": filters}
     total = await _db.zalo_internal_tasks.count_documents(query)
     if not total:
         return ("Không có công việc chưa hoàn thành được ghi nhận qua Zalo OA "
-                "trong phạm vi nhà bạn được phép xem. "
-                "Các đầu việc từ nguồn khác chưa được tích hợp vào danh sách này.")
-
-    # Only request staff-authorized tasks; one read covers at most 200 recent
-    # tasks, with a clear notice if the full list exceeds the Zalo text limit.
+                "trong phạm vi nhà/dự án được phép xem.")
     tasks = await _db.zalo_internal_tasks.find(
-        query,
-        {"_id": 0, "code": 1, "property_id": 1, "room_name": 1, "title": 1,
-         "status": 1}
+        query, {"_id": 0, "code": 1, "property_id": 1, "project_id": 1,
+                "room_name": 1, "title": 1, "status": 1}
     ).sort("updated_at", -1).limit(200).to_list(200)
     grouped = {}
     for task in tasks:
-        grouped.setdefault(task.get("property_id"), []).append(task)
+        if task.get("project_id"):
+            grouped.setdefault(("project", task["project_id"]), []).append(task)
+        else:
+            grouped.setdefault(("property", task.get("property_id")), []).append(task)
 
     def _house_sort_key(prop):
-        # Human-friendly sorting: 29, 86, 178, 252, 681 (not alphabetical
-        # string sorting where 178 would appear before 29).
         name = str(prop.get("name") or "").strip()
         number = re.match(r"^(\d+)", name)
         return (0, int(number.group(1)), _norm(name)) if number else (1, 0, _norm(name))
-
-    property_order = sorted((p for p in props if grouped.get(p["id"])), key=_house_sort_key)
-    names = {p["id"]: (p.get("name") or "Không rõ tòa nhà") for p in props}
+    ordered = ([("property", p) for p in sorted(props, key=_house_sort_key)] +
+               [("project", p) for p in sorted(projects, key=lambda x: _norm(x.get("name")))])
     lines = [f"CÔNG VIỆC CHƯA HOÀN THÀNH: {total} việc"]
     source_note = "Nguồn: công việc ghi nhận qua Zalo OA; chưa gồm nguồn khác."
-    # Keep enough room for a truncation notice and the source note. Zalo's
-    # outgoing message is limited to approximately 1,900 characters.
-    content_limit = 1650
     displayed = 0
     limit_reached = False
-    for prop in property_order:
-        entries = grouped[prop["id"]]
-        heading = f"🏢 {names[prop['id']]} ({len(entries)} việc)"
+    for kind, target in ordered:
+        entries = grouped.get((kind, target["id"]), [])
+        if not entries:
+            continue
+        heading = ("🏗 DỰ ÁN: " if kind == "project" else "🏢 ") + f"{target['name']} ({len(entries)} việc)"
         heading_written = False
         for task in entries:
             room = str(task.get("room_name") or "Khu vực chung").strip()[:70]
             title = re.sub(r"\s+", " ", str(task.get("title") or "Chưa có mô tả")).strip()[:140]
             status = "Đang xử lý" if task.get("status") == "in_progress" else "Chưa xử lý"
             code = str(task.get("code") or "Không có mã").strip()
-            item = f"• {room}: {title}\n  {status} · {code}"
-            addition = (["", heading] if not heading_written else []) + [item]
-            if len("\n".join(lines + addition)) > content_limit:
+            addition = (["", heading] if not heading_written else []) + [f"• {room}: {title}\n  {status} · {code}"]
+            if len("\n".join(lines + addition)) > 1630:
                 limit_reached = True
                 break
             lines.extend(addition)
             heading_written = True
             displayed += 1
-        # Keep the output in house order: never jump to a later house when an
-        # earlier house has an undisplayed task because of the message cap.
         if limit_reached:
             break
-
     if displayed < total:
         lines.append(f"Đang hiển thị {displayed}/{total} việc do giới hạn tin Zalo. "
                      "Xem đầy đủ tại GET /api/zalo/internal/tasks.")
@@ -366,8 +398,8 @@ async def _task_list(staff, house=""):
 async def _update_task(staff, code, status):
     task = await _db.zalo_internal_tasks.find_one({"code": code.upper()})
     if not task: return "Không tìm thấy mã công việc. Gõ CV để xem danh sách."
-    if not _allows(staff, task["property_id"]):
-        return "Bạn không có quyền cập nhật công việc thuộc tòa nhà này."
+    if not await _can_manage_task(staff, task):
+        return "Bạn không có quyền cập nhật công việc thuộc nhà/dự án này."
     if task.get("status") == "resolved" and status != "resolved":
         return "Công việc đã hoàn thành. Muốn mở lại cần quản trị viên thực hiện qua hệ thống."
     await _db.zalo_internal_tasks.update_one({"_id": task["_id"]}, {
@@ -506,6 +538,9 @@ def _help():
             "• CV hoặc CV 178: công việc đang mở\n"
             "• BAO 178 / 402 / Máy lạnh không mát: tạo đầu việc\n"
             "• BAO 178 / - / Hỏng đèn hành lang: sự cố khu vực chung\n"
+            "• BAO 110A Chu Văn An / - / Kiểm tra thi công: việc dự án\n"
+            "• TẠO DỰ ÁN 110A Chu Văn An (Owner, cần xác nhận)\n"
+            "• DUAN: liệt kê dự án được quyền xem\n"
             "• DANG CV-AB12CD34: bắt đầu xử lý\n"
             "• XONG CV-AB12CD34: hoàn thành\n"
             "• HETHAN hoặc HETHAN 178: HĐ hết hạn 30 ngày tới\n"
@@ -742,6 +777,8 @@ def initialize(db, router, owner_dependency):
     _db = db
     import zalo_agent
     zalo_agent.initialize(router, owner_dependency)
+    import zalo_projects
+    zalo_projects.initialize(router, owner_dependency)
     router.add_api_route("/internal/invites", _create_invite_api, methods=["POST"], dependencies=[Depends(owner_dependency)], tags=["LUMI Internal"])
     router.add_api_route("/internal/staff", _staff_api, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["LUMI Internal"])
     router.add_api_route("/internal/tasks", _tasks_api, methods=["GET"], dependencies=[Depends(owner_dependency)], tags=["LUMI Internal"])
@@ -777,9 +814,10 @@ async def _staff_api():
     return records
 
 
-async def _tasks_api(property_id: str = "", status: str = ""):
+async def _tasks_api(property_id: str = "", project_id: str = "", status: str = ""):
     filt = {}
     if property_id: filt["property_id"] = property_id
+    if project_id: filt["project_id"] = project_id
     if status: filt["status"] = status
     return await _db.zalo_internal_tasks.find(filt, {"_id": 0}).sort("updated_at", -1).limit(300).to_list(300)
 
@@ -808,6 +846,9 @@ async def setup_indexes():
     await _db.zalo_internal_staff.create_index([("oa_id", 1), ("lumi_user_id", 1)])
     await _db.zalo_internal_tasks.create_index([("property_id", 1), ("status", 1), ("updated_at", -1)])
     await _db.zalo_internal_tasks.create_index("code", unique=True)
+    await _db.zalo_internal_tasks.create_index([("project_id", 1), ("status", 1), ("updated_at", -1)])
+    import zalo_projects
+    await zalo_projects.setup_indexes()
     await _db.zalo_internal_pending.create_index("expires_at", expireAfterSeconds=0)
     await _db.zalo_internal_context.create_index("expires_at", expireAfterSeconds=0)
     await _db.zalo_internal_alerts.create_index([("oa_id", 1), ("created_at", -1)])
