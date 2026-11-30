@@ -2,12 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "../lib/api";
-import { Plus, Building2, Archive, Edit, ArrowRight, MapPin } from "lucide-react";
+import { Plus, Building2, Archive, Edit, ArrowRight, MapPin, Copy } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../components/ui/dialog";
 import { useAuth } from "../context/AuthContext";
+import { copyPropertyPaymentDetails } from "../lib/propertyPaymentPresets";
 
 const empty = {
   name: "", address: "", note: "", status: "active",
@@ -23,17 +24,91 @@ export default function Properties() {
   const [form, setForm] = useState(empty);
   const [editId, setEditId] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [savedProfiles, setSavedProfiles] = useState([]);
+  const [paymentSource, setPaymentSource] = useState("");
+  const [importedPaymentSource, setImportedPaymentSource] = useState("");
+  const [importingPayment, setImportingPayment] = useState(false);
+  const [saving, setSaving] = useState(false);
   const isOwner = user?.role === "owner";
 
   const load = useCallback(async () => { setLoading(true); try { const { data } = await api.get("/properties"); setList(data); } finally { setLoading(false); } }, []);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!open || !isOwner) return undefined;
+    let active = true;
+    // The library is optional: copying directly from another property still works
+    // on installations where invoice profiles have not yet been configured.
+    api.get("/invoice-profiles")
+      .then(({ data }) => { if (active) setSavedProfiles(Array.isArray(data) ? data : []); })
+      .catch(() => { if (active) setSavedProfiles([]); });
+    return () => { active = false; };
+  }, [open, isOwner]);
+
+  const resetEditor = () => {
+    setForm(empty);
+    setEditId(null);
+    setPaymentSource("");
+    setImportedPaymentSource("");
+  };
+
+  const applySavedPayment = async () => {
+    if (!paymentSource) return toast.error("Hãy chọn một căn hộ hoặc mẫu thanh toán đã lưu");
+    const separator = paymentSource.indexOf(":");
+    const kind = paymentSource.slice(0, separator);
+    const sourceId = paymentSource.slice(separator + 1);
+    if (!sourceId || !["property", "profile"].includes(kind)) return toast.error("Nguồn thanh toán không hợp lệ");
+    setImportingPayment(true);
+    try {
+      let saved;
+      let title;
+      if (kind === "property") {
+        const { data: sourceHouse } = await api.get(`/properties/${encodeURIComponent(sourceId)}`);
+        title = sourceHouse.name;
+        // Invoice generation prefers a globally assigned profile over legacy
+        // fields. Import the effective default of the source property.
+        if (sourceHouse.invoice_profile_id) {
+          const { data: effectiveProfile } = await api.get(`/invoice-profiles/${encodeURIComponent(sourceHouse.invoice_profile_id)}`);
+          saved = effectiveProfile;
+        } else {
+          saved = sourceHouse;
+        }
+      } else {
+        const { data: profile } = await api.get(`/invoice-profiles/${encodeURIComponent(sourceId)}`);
+        saved = profile;
+        title = profile.name;
+      }
+      setForm((previous) => copyPropertyPaymentDetails(previous, saved));
+      setImportedPaymentSource(title || "Mẫu đã lưu");
+      toast.success("Đã sao chép thông tin thanh toán. Kiểm tra và nhấn Lưu để áp dụng cho căn hộ này.");
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Không lấy được thông tin thanh toán đã lưu");
+    } finally {
+      setImportingPayment(false);
+    }
+  };
 
   const submit = async () => {
+    setSaving(true);
     try {
-      if (editId) { await api.put(`/properties/${editId}`, form); toast.success("Đã cập nhật"); }
-      else { await api.post("/properties", form); toast.success("Đã thêm căn hộ"); }
-      setOpen(false); setForm(empty); setEditId(null); load();
-    } catch (e) { toast.error(e.response?.data?.detail || "Thao tác thất bại"); }
+      if (editId) {
+        await api.put(`/properties/${encodeURIComponent(editId)}`, form);
+        // If this house was linked to a shared invoice profile, simply updating
+        // the legacy payment fields would NOT take effect on invoices. Detach
+        // that link only after the user deliberately imports another source.
+        if (importedPaymentSource && form.invoice_profile_id) {
+          await api.put(`/properties/${encodeURIComponent(editId)}/invoice-profile-default`, { invoice_profile_id: null });
+        }
+        toast.success("Đã cập nhật căn hộ và thông tin thanh toán");
+      } else {
+        await api.post("/properties", form);
+        toast.success("Đã thêm căn hộ");
+      }
+      setOpen(false); resetEditor(); load();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Chưa lưu được đầy đủ thông tin, vui lòng kiểm tra lại");
+    } finally {
+      setSaving(false);
+    }
   };
   const archive = async (p) => {
     if (!window.confirm(`Ngưng hoạt động "${p.name}"?`)) return;
@@ -42,7 +117,8 @@ export default function Properties() {
   const openEdit = async (p) => {
     try {
       const { data } = await api.get(`/properties/${p.id}`);
-      setForm(data); setEditId(p.id); setOpen(true);
+      setForm(data); setEditId(p.id);
+      setPaymentSource(""); setImportedPaymentSource(""); setOpen(true);
     } catch (e) { toast.error(e.response?.data?.detail || "Không tải được thông tin căn hộ"); }
   };
 
@@ -54,11 +130,11 @@ export default function Properties() {
           <p className="text-sm text-slate-500 mt-1">Thêm căn hộ, sau đó bấm vào để quản lý phòng bên trong.</p>
         </div>
         {isOwner && (
-          <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (!o) { setForm(empty); setEditId(null); } }}>
-            <DialogTrigger asChild><Button data-testid="add-property-btn" className="bg-blue-600 hover:bg-blue-700"><Plus className="h-4 w-4 mr-2" />Thêm căn hộ</Button></DialogTrigger>
-            <DialogContent className="bg-white max-w-2xl max-h-[90vh] overflow-y-auto">
-              <DialogHeader><DialogTitle>{editId ? "Sửa" : "Thêm"} căn hộ</DialogTitle></DialogHeader>
-              <div className="space-y-3">
+          <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (!o) resetEditor(); }}>
+            <DialogTrigger asChild><Button onClick={resetEditor} data-testid="add-property-btn" className="bg-blue-600 hover:bg-blue-700"><Plus className="h-4 w-4 mr-2" />Thêm căn hộ</Button></DialogTrigger>
+            <DialogContent className="bg-white max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
+              <DialogHeader className="shrink-0"><DialogTitle>{editId ? "Sửa" : "Thêm"} căn hộ</DialogTitle></DialogHeader>
+              <div className="space-y-3 min-h-0 flex-1 overflow-y-auto pr-1">
                 <div><Label>Tên căn hộ / nhà trọ</Label><Input data-testid="property-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
                 <div><Label>Địa chỉ</Label><Input value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></div>
                 <div><Label>Ghi chú</Label><Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></div>
@@ -71,14 +147,48 @@ export default function Properties() {
                 <div className="pt-3 border-t border-slate-200">
                   <div className="font-display font-bold text-sm mb-2 text-slate-900">Thông tin hoá đơn & chuyển khoản</div>
                   <p className="text-xs text-slate-500 mb-3">Dùng khi xuất hoá đơn in. Mỗi căn hộ có thể cấu hình riêng.</p>
+                  <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3 mb-4 space-y-2" data-testid="property-payment-preset-panel">
+                    <Label className="font-semibold text-blue-900">Sao chép phương án thanh toán đã lưu</Label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <select
+                        aria-label="Chọn thông tin thanh toán từ căn hộ khác hoặc mẫu dùng chung"
+                        data-testid="property-payment-preset-select"
+                        className="h-10 w-full min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-3 text-sm"
+                        value={paymentSource}
+                        onChange={(e) => setPaymentSource(e.target.value)}
+                      >
+                        <option value="">— Chọn căn hộ khác hoặc mẫu dùng chung —</option>
+                        <optgroup label="Thông tin từ căn hộ khác">
+                          {list.filter((p) => p.id !== editId).map((p) => (
+                            <option key={p.id} value={`property:${p.id}`}>{p.name}{p.status === "inactive" ? " (ngưng hoạt động)" : ""}</option>
+                          ))}
+                        </optgroup>
+                        {savedProfiles.length > 0 && (
+                          <optgroup label="Mẫu thanh toán dùng chung">
+                            {savedProfiles.map((p) => <option key={p.id} value={`profile:${p.id}`}>{p.name}</option>)}
+                          </optgroup>
+                        )}
+                      </select>
+                      <Button type="button" variant="outline" onClick={applySavedPayment} disabled={!paymentSource || importingPayment} data-testid="property-payment-preset-apply">
+                        <Copy className="h-4 w-4 mr-1" />{importingPayment ? "Đang lấy..." : "Áp dụng"}
+                      </Button>
+                    </div>
+                    <p className="text-xs text-slate-600">Chỉ sao chép ngân hàng, số tài khoản, chủ tài khoản, nội dung chuyển khoản, QR và ghi chú. Giữ nguyên tên căn hộ, tiêu đề hóa đơn và dòng logo. Không thay đổi căn hộ nguồn; các cấu hình riêng đã lưu theo từng tháng vẫn được ưu tiên khi xuất hóa đơn.</p>
+                    {importedPaymentSource && (
+                      <p className="text-xs font-medium text-emerald-700" data-testid="property-payment-preset-preview">
+                        Đã lấy từ “{importedPaymentSource}”. Bạn có thể chỉnh các ô bên dưới trước khi nhấn Lưu. Kiểm tra mã nhà trong nội dung chuyển khoản.
+                        {editId && form.invoice_profile_id ? " Khi lưu, mẫu dùng chung mặc định cũ của căn hộ này sẽ được ngắt để áp dụng thông tin vừa chọn." : ""}
+                      </p>
+                    )}
+                  </div>
                   <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div><Label>Tiêu đề hoá đơn</Label><Input placeholder="HÓA ĐƠN TIỀN NHÀ 86/1 THÍCH QUẢNG ĐỨC" value={form.invoice_title} onChange={(e) => setForm({ ...form, invoice_title: e.target.value })} /></div>
                       <div><Label>Dòng chữ logo (dưới chữ LUMI)</Label><Input value={form.invoice_logo_text} onChange={(e) => setForm({ ...form, invoice_logo_text: e.target.value })} /></div>
                       <div><Label>Tên ngân hàng</Label><Input placeholder="VPBANK" value={form.payment_bank_name} onChange={(e) => setForm({ ...form, payment_bank_name: e.target.value })} data-testid="property-bank" /></div>
                       <div><Label>Số tài khoản</Label><Input value={form.payment_account_number} onChange={(e) => setForm({ ...form, payment_account_number: e.target.value })} data-testid="property-account" /></div>
-                      <div className="col-span-2"><Label>Chủ tài khoản</Label><Input placeholder="CÔNG TY TNHH LUMI STAY" value={form.payment_account_holder} onChange={(e) => setForm({ ...form, payment_account_holder: e.target.value })} /></div>
-                      <div className="col-span-2"><Label>Nội dung chuyển khoản (mẫu)</Label><Input placeholder="Ghi tên + số phòng + 86TQD" value={form.payment_transfer_note} onChange={(e) => setForm({ ...form, payment_transfer_note: e.target.value })} /></div>
+                      <div className="sm:col-span-2"><Label>Chủ tài khoản</Label><Input placeholder="CÔNG TY TNHH LUMI STAY" value={form.payment_account_holder} onChange={(e) => setForm({ ...form, payment_account_holder: e.target.value })} /></div>
+                      <div className="sm:col-span-2"><Label>Nội dung chuyển khoản (mẫu)</Label><Input placeholder="Ghi tên + số phòng + 86TQD" value={form.payment_transfer_note} onChange={(e) => setForm({ ...form, payment_transfer_note: e.target.value })} /></div>
                     </div>
                     <div>
                       <Label>Ảnh QR chuyển khoản</Label>
@@ -104,9 +214,9 @@ export default function Properties() {
                   </div>
                 </div>
               </div>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => setOpen(false)}>Huỷ</Button>
-                <Button data-testid="property-submit" onClick={submit} className="bg-blue-600 hover:bg-blue-700">Lưu</Button>
+              <DialogFooter className="shrink-0 border-t border-slate-100 pt-3">
+                <Button variant="outline" onClick={() => { setOpen(false); resetEditor(); }} disabled={saving}>Huỷ</Button>
+                <Button data-testid="property-submit" onClick={submit} disabled={saving || importingPayment} className="bg-blue-600 hover:bg-blue-700">{saving ? "Đang lưu..." : "Lưu"}</Button>
               </DialogFooter>
             </DialogContent>
           </Dialog>
