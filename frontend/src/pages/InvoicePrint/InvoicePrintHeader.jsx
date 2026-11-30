@@ -1,8 +1,11 @@
 export function InvoicePrintHeader({ pay, inv, monthFmt, tenantName, tenantPhone, room }) {
   return (
     <div className="header-grid">
-      <div className="header-left">
+      <div className="header-left" style={{ flexDirection: "column", gap: 4 }}>
         <img src="/lumi-logo.webp" alt="LUMI STAY" className="logo-img" crossOrigin="anonymous" />
+        {pay.invoice_logo_text && pay.invoice_logo_text.trim().toUpperCase() !== "LUMI STAY" && (
+          <div style={{ fontSize: 10, fontWeight: 700, textAlign: "center", lineHeight: 1.2 }}>{pay.invoice_logo_text}</div>
+        )}
       </div>
       <div className="header-right">
         <div className="header-title">{pay.invoice_title}</div>
