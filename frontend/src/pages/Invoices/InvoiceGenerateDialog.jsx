@@ -6,6 +6,12 @@ import { Label } from "../../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../../components/ui/dialog";
 
 export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, setForm, preview, generate }) {
+  const manualDiscounts = form.manual_discount_items || [{ name: "", amount: form.discount_amount || 0 }];
+  const setManualDiscounts = (items) => {
+    const next = items.length ? items : [{ name: "", amount: 0 }];
+    setForm({ ...form, manual_discount_items: next,
+      discount_amount: next.reduce((sum, item) => sum + (Math.max(0, Number(item.amount) || 0)), 0) });
+  };
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild><Button data-testid="add-invoice-btn" className="bg-blue-600 hover:bg-blue-700"><Plus className="h-4 w-4 mr-2" />Tạo hoá đơn tháng</Button></DialogTrigger>
@@ -30,9 +36,36 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
             />
             <p className="text-[11px] text-slate-500 mt-1">Mặc định = ngày xuất hoá đơn của phòng + 5 ngày. Bạn có thể đổi riêng cho phòng/kỳ này trước khi tạo và phát hành hoá đơn.</p>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div><Label>Phụ phí khác (₫)</Label><Input type="number" value={form.extra_amount} onChange={(e) => setForm({ ...form, extra_amount: +e.target.value })} /></div>
-            <div><Label>Giảm trừ (₫)</Label><Input type="number" value={form.discount_amount} onChange={(e) => setForm({ ...form, discount_amount: +e.target.value })} /></div>
+          <div><Label>Phụ phí khác (₫)</Label><Input type="number" min="0" value={form.extra_amount} onChange={(e) => setForm({ ...form, extra_amount: +e.target.value })} /></div>
+          <div className="space-y-2 rounded-lg border border-rose-100 bg-rose-50/30 p-3" data-testid="manual-discount-inputs">
+            <div className="flex items-center justify-between gap-3">
+              <Label>Giảm trừ nhập tay</Label>
+              <Button type="button" variant="outline" size="sm" onClick={() => setManualDiscounts([...manualDiscounts, { name: "", amount: 0 }])}>
+                <Plus className="h-3.5 w-3.5 mr-1" /> Thêm khoản
+              </Button>
+            </div>
+            <p className="text-[11px] text-slate-500">Nhập tên/lý do cho từng khoản; các khuyến mãi tự động sẽ được hiển thị riêng trên hóa đơn.</p>
+            {manualDiscounts.map((item, idx) => (
+              <div className="flex items-end gap-2" key={idx}>
+                <div className="min-w-0 flex-[2]">
+                  <Label className="text-xs">Tên khoản giảm trừ</Label>
+                  <Input aria-label={`Tên khoản giảm trừ ${idx + 1}`} placeholder="VD: Hỗ trợ gửi xe" maxLength={160}
+                    value={item.name} onChange={(e) => setManualDiscounts(manualDiscounts.map((x, i) => i === idx ? { ...x, name: e.target.value } : x))} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <Label className="text-xs">Số tiền (₫)</Label>
+                  <Input aria-label={`Số tiền giảm trừ ${idx + 1}`} type="number" min="0" value={item.amount}
+                    onChange={(e) => setManualDiscounts(manualDiscounts.map((x, i) => i === idx ? { ...x, amount: Math.max(0, Number(e.target.value) || 0) } : x))} />
+                </div>
+                {manualDiscounts.length > 1 && (
+                  <Button type="button" variant="ghost" size="sm" aria-label={`Xóa giảm trừ ${idx + 1}`}
+                    onClick={() => setManualDiscounts(manualDiscounts.filter((_, i) => i !== idx))}>Xóa</Button>
+                )}
+              </div>
+            ))}
+            <div className="flex justify-between text-xs font-semibold text-rose-800">
+              <span>Tổng giảm trừ nhập tay</span><span>{fmtVND(form.discount_amount || 0)}</span>
+            </div>
           </div>
           <div><Label>Ghi chú</Label><Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></div>
 
@@ -65,7 +98,12 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
                     </div>
                   )}
                   {preview.manual_extra > 0 && <div className="flex justify-between"><span>Phụ phí (nhập tay)</span><b className="font-mono-tabular">+{fmtVND(preview.manual_extra)}</b></div>}
-                  {preview.manual_discount > 0 && <div className="flex justify-between"><span>Giảm trừ (nhập tay)</span><b className="font-mono-tabular text-rose-600">-{fmtVND(preview.manual_discount)}</b></div>}
+                  {manualDiscounts.filter((item) => Number(item.amount) > 0).map((item, idx) => (
+                    <div key={idx} className="flex justify-between gap-2 text-xs">
+                      <span>Giảm trừ nhập tay: {item.name?.trim() || "(chưa nhập tên)"}</span>
+                      <b className="shrink-0 font-mono-tabular text-rose-600">-{fmtVND(item.amount)}</b>
+                    </div>
+                  ))}
                   {preview.previous_debt_amount > 0 && (
                     <div className="flex justify-between rounded-lg bg-rose-50 border border-rose-200 px-2 py-1.5 text-rose-800">
                       <span>Nợ kỳ trước{preview.previous_debt_billing_month ? ` (${preview.previous_debt_billing_month})` : ""}</span>

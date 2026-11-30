@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Printer, Save } from "lucide-react";
 import { toast } from "sonner";
 import { api, fmtVND } from "../../lib/api";
+import { getInvoiceDiscountBreakdown } from "../../lib/invoiceDiscounts";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
@@ -31,6 +32,7 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
   const paid = viewInv ? Number(viewInv.amount_paid || (viewInv.status === "paid" ? viewInv.total_amount : 0)) : 0;
   const outstanding = viewInv ? Number(viewInv.outstanding_amount != null ? viewInv.outstanding_amount : Math.max(0, (viewInv.total_amount || 0) - paid)) : 0;
   const partialDebt = paid > 0.01 && outstanding > 0.01;
+  const discounts = viewInv ? getInvoiceDiscountBreakdown(viewInv) : { lines: [], total: 0 };
 
   return (
     <Dialog open={!!viewInv} onOpenChange={(o) => !o && setViewInv(null)}>
@@ -78,7 +80,13 @@ export function InvoiceDetailDialog({ viewInv, setViewInv, roomMap, onUpdated })
               <div className="flex justify-between"><span>Phí dịch vụ</span><span className="font-mono-tabular">{fmtVND(viewInv.service_amount)}</span></div>
               {viewInv.contract_extra_fees?.map((f) => <div key={f.id || f.name} className="flex justify-between text-amber-800"><span>{f.name} <span className="text-xs text-slate-400">(phí HĐ)</span></span><span className="font-mono-tabular">{fmtVND(f.amount)}</span></div>)}
               {viewInv.extra_amount > 0 && <div className="flex justify-between"><span>Phụ phí</span><span className="font-mono-tabular">{fmtVND(viewInv.extra_amount)}</span></div>}
-              {viewInv.discount_amount > 0 && <div className="flex justify-between"><span>Giảm trừ</span><span className="font-mono-tabular text-rose-600">-{fmtVND(viewInv.discount_amount)}</span></div>}
+              {discounts.lines.map((line, index) => (
+                <div key={`discount-${index}`} className="flex justify-between gap-3 text-emerald-700">
+                  <span>{line.kind === "promotion" ? "Khuyến mãi: " : line.kind === "manual" ? "Giảm trừ nhập tay: " : ""}{line.name}</span>
+                  <span className="shrink-0 font-mono-tabular">-{fmtVND(line.amount)}</span>
+                </div>
+              ))}
+              {discounts.total > 0 && <div className="flex justify-between font-semibold"><span>Tổng giảm trừ</span><span className="font-mono-tabular text-rose-600">-{fmtVND(discounts.total)}</span></div>}
               {viewInv.previous_debt_amount > 0 && <div className="flex justify-between font-semibold text-rose-700"><span>Nợ kỳ trước</span><span className="font-mono-tabular">+{fmtVND(viewInv.previous_debt_amount)}</span></div>}
             </div>
             <div className="border-t border-slate-100 pt-2 space-y-2">
