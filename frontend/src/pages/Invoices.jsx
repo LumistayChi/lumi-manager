@@ -26,7 +26,9 @@ export default function Invoices() {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({
     room_id: "", billing_month: new Date().toISOString().slice(0, 7),
-    extra_amount: 0, discount_amount: 0, due_date: "", note: "",
+    extra_amount: 0, discount_amount: 0,
+    manual_discount_items: [{ name: "", amount: 0 }],
+    due_date: "", note: "",
   });
   const [preview, setPreview] = useState(null);
   const [filterMonth, setFilterMonth] = useState("all");
@@ -104,6 +106,9 @@ export default function Invoices() {
   const generate = async () => {
     try {
       if (!form.room_id) return toast.error("Chọn phòng");
+      if ((form.manual_discount_items || []).some((item) => Number(item.amount) > 0 && !item.name?.trim())) {
+        return toast.error("Vui lòng ghi rõ tên/lý do cho từng khoản giảm trừ nhập tay");
+      }
       await api.post("/invoices/generate", form);
       toast.success("Đã tạo hoá đơn tháng");
       setOpen(false);
