@@ -231,11 +231,18 @@ class MeterReadingIn(BaseModel):
     reading_date: Optional[str] = None  # YYYY-MM-DD; batch AI defaults to Vietnam business date
 
 # Invoice
+class InvoiceManualDiscountIn(BaseModel):
+    name: str = Field(default="", max_length=160)
+    amount: float = Field(ge=0)
+
+
 class InvoiceGenerateIn(BaseModel):
     room_id: str
     billing_month: str
     extra_amount: float = 0
-    discount_amount: float = 0
+    discount_amount: float = 0  # Legacy manual discount; or sum of manual_discount_items
+    manual_discount_items: List[InvoiceManualDiscountIn] = Field(default_factory=list)
+    manual_discount_name: Optional[str] = Field(default="", max_length=160)  # Legacy single-line label
     # Optional per-invoice payment deadline selected before the draft is created.
     # When omitted, the room/contract default (scheduled issue date + 5 days) is used.
     due_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
@@ -1596,6 +1603,35 @@ async def preview_invoice(room_id: str, billing_month: str, extra_amount: float 
         "total_amount": total, "has_existing_invoice": bool(dup),
     }
 
+def _manual_invoice_discount_snapshot(data: InvoiceGenerateIn):
+    """Store a per-invoice snapshot; never recalculate issued invoices from live promotions.
+
+    The legacy discount_amount field continues to work for old API callers.
+    For new clients, the field must equal the sum of the named manual items.
+    """
+    if not data.manual_discount_items:
+        if data.discount_amount < 0:
+            raise HTTPException(400, "Giảm trừ nhập tay không được âm")
+        if data.discount_amount <= 0:
+            return 0.0, []
+        name = (data.manual_discount_name or "").strip() or "Giảm trừ nhập tay"
+        return float(data.discount_amount), [{"name": name, "amount": float(data.discount_amount)}]
+
+    items = []
+    for item in data.manual_discount_items:
+        amount = float(item.amount)
+        if amount <= 0:
+            continue
+        name = (item.name or "").strip()
+        if not name:
+            raise HTTPException(400, "Mỗi khoản giảm trừ nhập tay phải có tên/lý do")
+        items.append({"name": name, "amount": amount})
+    total = sum(item["amount"] for item in items)
+    if abs(total - float(data.discount_amount)) > 0.01:
+        raise HTTPException(400, "Tổng giảm trừ nhập tay không khớp với từng khoản")
+    return total, items
+
+
 @api.post("/invoices/generate")
 async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_current_user)):
     """Create a draft monthly invoice using parallel lookups and frozen fee snapshots."""
@@ -1617,7 +1653,8 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     promo_task = compute_room_promotions(data.room_id, data.billing_month, subtotal)
     debt_task = _previous_invoice_debt(data.room_id, data.billing_month)
     (auto_disc, auto_ext, applied), (previous_debt, debt_source) = await asyncio.gather(promo_task, debt_task)
-    final_extra = data.extra_amount + auto_ext; final_disc = data.discount_amount + auto_disc
+    manual_discount_total, manual_discount_items = _manual_invoice_discount_snapshot(data)
+    final_extra = data.extra_amount + auto_ext; final_disc = manual_discount_total + auto_disc
     current_charges = max(0.0, subtotal + contract_extra_amount + final_extra - final_disc)
     total = current_charges + previous_debt
     schedule = _invoice_schedule_from_loaded(room, contract, data.billing_month)
@@ -1641,7 +1678,10 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
         "water_amount": water_amount, "tenants_count": tenants_count, "service_amount": service_amount,
         "contract_extra_fees": contract_extra_fees, "contract_extra_amount": contract_extra_amount,
         "extra_amount": final_extra, "discount_amount": final_disc, "manual_extra": data.extra_amount,
-        "manual_discount": data.discount_amount, "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
+        "manual_discount": manual_discount_total,
+        "manual_discount_items": manual_discount_items,
+        "manual_discount_name": manual_discount_items[0]["name"] if len(manual_discount_items) == 1 else "",
+        "auto_promo_extra": auto_ext, "auto_promo_discount": auto_disc,
         "applied_promotions": applied, "current_charges_amount": current_charges,
         "previous_debt_amount": previous_debt,
         "previous_debt_invoice_id": debt_source.get("id") if debt_source and previous_debt > 0 else None,
