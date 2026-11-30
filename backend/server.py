@@ -18,6 +18,7 @@ import urllib.error
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 import calendar
+import math
 from typing import List, Optional, Literal
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Form
 from fastapi.responses import FileResponse, StreamingResponse
@@ -236,10 +237,17 @@ class InvoiceManualDiscountIn(BaseModel):
     amount: float = Field(ge=0)
 
 
+class InvoiceManualExtraIn(BaseModel):
+    name: str = Field(default="", max_length=160)
+    amount: float = Field(ge=0)
+
+
 class InvoiceGenerateIn(BaseModel):
     room_id: str
     billing_month: str
-    extra_amount: float = 0
+    extra_amount: float = 0  # Legacy manual extra; or sum of manual_extra_items
+    manual_extra_items: List[InvoiceManualExtraIn] = Field(default_factory=list)
+    manual_extra_name: Optional[str] = Field(default="", max_length=160)  # Legacy single-line label
     discount_amount: float = 0  # Legacy manual discount; or sum of manual_discount_items
     manual_discount_items: List[InvoiceManualDiscountIn] = Field(default_factory=list)
     manual_discount_name: Optional[str] = Field(default="", max_length=160)  # Legacy single-line label
@@ -1632,6 +1640,37 @@ def _manual_invoice_discount_snapshot(data: InvoiceGenerateIn):
     return total, items
 
 
+def _manual_invoice_extra_snapshot(data: InvoiceGenerateIn):
+    """Validate named extra charges, retaining old clients that send only extra_amount.
+
+    The snapshot is frozen into the invoice, so future changes to a promotion or
+    input form never alter what the tenant sees for an already-created invoice.
+    """
+    if not math.isfinite(data.extra_amount) or data.extra_amount < 0:
+        raise HTTPException(400, "Khoản thu thêm không hợp lệ")
+    if len(data.manual_extra_items) > 30:
+        raise HTTPException(400, "Tối đa 30 khoản thu thêm trong một hóa đơn")
+    if not data.manual_extra_items:
+        if data.extra_amount <= 0:
+            return 0.0, []
+        name = (data.manual_extra_name or "").strip() or "Thu thêm (chưa có tên chi tiết)"
+        return float(data.extra_amount), [{"name": name, "amount": float(data.extra_amount)}]
+
+    items = []
+    for item in data.manual_extra_items:
+        amount = float(item.amount)
+        if amount <= 0:
+            continue
+        name = (item.name or "").strip()
+        if not name:
+            raise HTTPException(400, "Mỗi khoản thu thêm phải có tên/lý do")
+        items.append({"name": name, "amount": amount})
+    total = sum(item["amount"] for item in items)
+    if abs(total - float(data.extra_amount)) > 0.01:
+        raise HTTPException(400, "Tổng thu thêm không khớp với từng khoản")
+    return total, items
+
+
 @api.post("/invoices/generate")
 async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_current_user)):
     """Create a draft monthly invoice using parallel lookups and frozen fee snapshots."""
@@ -1654,7 +1693,8 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     debt_task = _previous_invoice_debt(data.room_id, data.billing_month)
     (auto_disc, auto_ext, applied), (previous_debt, debt_source) = await asyncio.gather(promo_task, debt_task)
     manual_discount_total, manual_discount_items = _manual_invoice_discount_snapshot(data)
-    final_extra = data.extra_amount + auto_ext; final_disc = manual_discount_total + auto_disc
+    manual_extra_total, manual_extra_items = _manual_invoice_extra_snapshot(data)
+    final_extra = manual_extra_total + auto_ext; final_disc = manual_discount_total + auto_disc
     current_charges = max(0.0, subtotal + contract_extra_amount + final_extra - final_disc)
     total = current_charges + previous_debt
     schedule = _invoice_schedule_from_loaded(room, contract, data.billing_month)
@@ -1677,7 +1717,9 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
         "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
         "water_amount": water_amount, "tenants_count": tenants_count, "service_amount": service_amount,
         "contract_extra_fees": contract_extra_fees, "contract_extra_amount": contract_extra_amount,
-        "extra_amount": final_extra, "discount_amount": final_disc, "manual_extra": data.extra_amount,
+        "extra_amount": final_extra, "discount_amount": final_disc, "manual_extra": manual_extra_total,
+        "manual_extra_items": manual_extra_items,
+        "manual_extra_name": manual_extra_items[0]["name"] if len(manual_extra_items) == 1 else "",
         "manual_discount": manual_discount_total,
         "manual_discount_items": manual_discount_items,
         "manual_discount_name": manual_discount_items[0]["name"] if len(manual_discount_items) == 1 else "",
