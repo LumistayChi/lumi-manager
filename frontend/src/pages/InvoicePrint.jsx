@@ -72,8 +72,9 @@ export default function InvoicePrint() {
   const monthFmt = inv.billing_month ? inv.billing_month.split("-").reverse().join("/") : "";
   const paid = Number(inv.amount_paid || (inv.status === "paid" ? inv.total_amount : 0));
   const remaining = Number(inv.outstanding_amount != null ? inv.outstanding_amount : Math.max(0, inv.total_amount - paid));
-  const qrSrc = pay.payment_qr_image
-    || `https://img.vietqr.io/image/${encodeURIComponent(pay.payment_bank_name || "VPB")}-${encodeURIComponent(pay.payment_account_number || "")}-compact2.png?amount=${remaining > 0 ? remaining : inv.total_amount}&addInfo=${encodeURIComponent(`${tenantName} ${room?.room_name || ""}`)}&accountName=${encodeURIComponent(pay.payment_account_holder || "")}`;
+  const qrSrc = pay.payment_qr_image || (pay.payment_bank_name && pay.payment_account_number
+    ? `https://img.vietqr.io/image/${encodeURIComponent(pay.payment_bank_name)}-${encodeURIComponent(pay.payment_account_number)}-compact2.png?amount=${remaining > 0 ? remaining : inv.total_amount}&addInfo=${encodeURIComponent(`${tenantName} ${room?.room_name || ""}`)}&accountName=${encodeURIComponent(pay.payment_account_holder || "")}`
+    : "");
 
   const downloadPng = async () => {
     if (!sheetRef.current) return;
@@ -224,7 +225,7 @@ export default function InvoicePrint() {
       `}</style>
 
       <div className="invoice-toolbar" ref={toolbarRef}>
-        {pay.has_override && <span className="ov-badge" data-testid="override-badge">Dùng thông tin thanh toán riêng cho tháng {inv.billing_month}</span>}
+        {pay.has_override && <span className="ov-badge" data-testid="override-badge">Thông tin chuyển khoản lưu theo hóa đơn</span>}
         <span className="scale-label">Hiển thị {Math.round(previewScale * 100)}%</span>
         <button onClick={() => setFitToScreen(true)} className={fitToScreen ? "active" : ""}>Vừa màn hình</button>
         <button onClick={() => setFitToScreen(false)} className={!fitToScreen ? "active" : ""}>100%</button>

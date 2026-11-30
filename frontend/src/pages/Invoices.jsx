@@ -8,6 +8,8 @@ import { InvoiceFilters } from "./Invoices/InvoiceFilters";
 import { InvoiceTable } from "./Invoices/InvoiceTable";
 import { InvoiceDetailDialog } from "./Invoices/InvoiceDetailDialog";
 import { InvoicePaymentDialog } from "./Invoices/InvoicePaymentDialog";
+import { InvoiceProfileManager } from "./Invoices/InvoiceProfileManager";
+import { useAuth } from "../context/AuthContext";
 
 const STATUS = {
   draft: { label: "Nháp", cls: "bg-slate-100 text-slate-600" },
@@ -18,6 +20,14 @@ const STATUS = {
 };
 
 export default function Invoices() {
+  const { user } = useAuth();
+  const isOwner = user?.role === "owner";
+  const [invoiceProfiles, setInvoiceProfiles] = useState([]);
+  const reloadProfiles = useCallback(async () => {
+    try { const { data } = await api.get("/invoice-profiles"); setInvoiceProfiles(data || []); }
+    catch (e) { toast.error("Không tải được thư viện thông tin hóa đơn"); }
+  }, []);
+  useEffect(() => { reloadProfiles(); }, [reloadProfiles]);
   const [list, setList] = useState([]);
   const [rooms, setRooms] = useState([]);
   const [props, setProps] = useState([]);
@@ -30,6 +40,7 @@ export default function Invoices() {
     manual_extra_items: [{ name: "", amount: 0 }],
     manual_discount_items: [{ name: "", amount: 0 }],
     due_date: "", note: "",
+    invoice_profile_id: null, payment_info: null, remember_payment_for_month: false,
   });
   const [preview, setPreview] = useState(null);
   const [filterMonth, setFilterMonth] = useState("all");
@@ -113,8 +124,9 @@ export default function Invoices() {
       if ((form.manual_extra_items || []).some((item) => Number(item.amount) > 0 && !item.name?.trim())) {
         return toast.error("Vui lòng ghi rõ tên/lý do cho từng khoản thu thêm");
       }
-      await api.post("/invoices/generate", form);
+      const { data: generated } = await api.post("/invoices/generate", form);
       toast.success("Đã tạo hoá đơn tháng");
+      if (generated?.payment_month_save_warning) toast.warning(generated.payment_month_save_warning);
       setOpen(false);
       await loadMeta();
       if (page !== 1) setPage(1);
@@ -170,7 +182,8 @@ export default function Invoices() {
           <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">Hoá đơn hàng tháng</h1>
           <p className="text-sm text-slate-500 mt-1">Theo dõi phát hành, hạn thu, các lần thu thực tế và công nợ. Danh sách được lọc và phân trang trực tiếp từ hệ thống để tải nhanh hơn.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {isOwner && <InvoiceProfileManager profiles={invoiceProfiles} reloadProfiles={reloadProfiles} />}
           <Button variant="outline" size="sm" onClick={() => refresh({ refreshMeta: true })} disabled={loading}>
             <RefreshCw className={`h-4 w-4 mr-1.5 ${loading ? "animate-spin" : ""}`} />Làm mới
           </Button>
@@ -179,6 +192,7 @@ export default function Invoices() {
             rooms={rooms} propMap={propMap}
             form={form} setForm={setForm}
             preview={preview} generate={generate}
+            profiles={invoiceProfiles} isOwner={isOwner}
           />
         </div>
       </div>
