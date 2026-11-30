@@ -41,3 +41,13 @@ export function getInvoiceDiscountBreakdown(inv = {}) {
   // Display the stored total separately; do not recalculate it from rows.
   return { lines, total };
 }
+
+/** Customer-facing label; never reveal the internal data-entry method on invoices. */
+export function getInvoiceDiscountLabel(line = {}) {
+  const name = String(line.name || "").trim();
+  if (line.kind === "promotion") return name ? `Khuyến mãi: ${name}` : "Khuyến mãi";
+  if (line.kind !== "manual") return name;
+  const detail = name.replace(/^giảm trừ(?: nhập tay)?\s*:\s*/i, "").trim();
+  if (!detail || /^giảm trừ(?: nhập tay)?$/i.test(detail)) return "Giảm trừ";
+  return `Giảm trừ: ${detail}`;
+}
