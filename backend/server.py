@@ -19,6 +19,8 @@ from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 import calendar
 import math
+import hashlib
+import re
 from typing import List, Optional, Literal
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Form
 from fastapi.responses import FileResponse, StreamingResponse
@@ -231,6 +233,29 @@ class MeterReadingIn(BaseModel):
     unit_price: Optional[float] = None  # fallback to room price if None
     reading_date: Optional[str] = None  # YYYY-MM-DD; batch AI defaults to Vietnam business date
 
+# Shared invoice/payment details (not monetary invoice line items).
+INVOICE_PAYMENT_KEYS = (
+    "invoice_title", "invoice_logo_text", "payment_bank_name",
+    "payment_account_number", "payment_account_holder",
+    "payment_transfer_note", "payment_qr_image", "payment_notes",
+)
+
+class InvoicePaymentInfoIn(BaseModel):
+    invoice_title: str = Field(default="", max_length=240)
+    invoice_logo_text: str = Field(default="LUMI STAY", max_length=90)
+    payment_bank_name: str = Field(default="", max_length=120)
+    payment_account_number: str = Field(default="", max_length=90)
+    payment_account_holder: str = Field(default="", max_length=200)
+    payment_transfer_note: str = Field(default="", max_length=300)
+    payment_qr_image: str = Field(default="", max_length=2_100_000)
+    payment_notes: str = Field(default="", max_length=3500)
+
+class SharedInvoiceProfileIn(InvoicePaymentInfoIn):
+    name: str = Field(min_length=2, max_length=160)
+
+class AssignInvoiceProfileIn(BaseModel):
+    invoice_profile_id: Optional[str] = None
+
 # Invoice
 class InvoiceManualDiscountIn(BaseModel):
     name: str = Field(default="", max_length=160)
@@ -255,6 +280,13 @@ class InvoiceGenerateIn(BaseModel):
     # When omitted, the room/contract default (scheduled issue date + 5 days) is used.
     due_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     note: Optional[str] = ""
+    # Shared template selected for this invoice; an empty ID means use the
+    # monthly override -> house default profile -> legacy house settings.
+    invoice_profile_id: Optional[str] = None
+    # Optional editable snapshot of invoice/payment fields for just this invoice.
+    payment_info: Optional[InvoicePaymentInfoIn] = None
+    # Owner may reuse selected fields as this building's monthly default.
+    remember_payment_for_month: bool = False
 
 class InvoiceStatusIn(BaseModel):
     status: Literal["draft", "issued", "paid", "overdue", "cancelled"]
@@ -1683,6 +1715,31 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     if not room: raise HTTPException(404, "Không tìm thấy phòng")
     if dup: raise HTTPException(400, "Đã có hoá đơn cho phòng trong tháng này")
 
+    prop = await db.properties.find_one({"id": room.get("property_id")}, {"_id": 0})
+    if not prop:
+        raise HTTPException(404, "Nhà của phòng đã bị xóa")
+    if data.invoice_profile_id:
+        selected_profile = await db.invoice_profiles.find_one({"id": data.invoice_profile_id}, {"_id": 0})
+        if not selected_profile:
+            raise HTTPException(404, "Mẫu hoá đơn được chọn không còn tồn tại")
+        pay_info = _invoice_payment_fields(selected_profile)
+        selected_source = "selected_profile"
+    else:
+        pay_info, selected_source, _ = await _resolve_property_invoice_payment(prop, data.billing_month)
+    if data.payment_info is not None:
+        pay_info = _invoice_payment_fields(data.payment_info.model_dump())
+        selected_source = "custom"  # Per-invoice manual override
+    if not pay_info.get("invoice_title"):
+        pay_info["invoice_title"] = f"HÓA ĐƠN TIỀN NHÀ {prop.get('address') or prop.get('name') or ''}"
+    if not pay_info.get("invoice_logo_text"):
+        pay_info["invoice_logo_text"] = "LUMI STAY"
+    _validate_invoice_qr(pay_info.get("payment_qr_image", ""))
+    if data.remember_payment_for_month and user.get("role") != "owner":
+        raise HTTPException(403, "Chỉ Owner mới được đặt mặc định cho toàn nhà trong tháng")
+    pay_snapshot = await _freeze_invoice_payment_info(pay_info)
+    pay_snapshot["invoice_profile_id"] = data.invoice_profile_id or None
+    pay_snapshot["source"] = selected_source
+
     electricity_amount = meter["amount"] if meter else 0
     water_amount = tenants_count * room.get("water_price_per_person", 0)
     service_amount = room.get("service_fee_per_room", 0)
@@ -1712,6 +1769,7 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
     doc = {
         "id": new_id(), "created_at": now_iso(), "room_id": data.room_id, "property_id": room.get("property_id"),
         "contract_id": contract["id"] if contract else None, "billing_month": data.billing_month,
+        "payment_info_snapshot": pay_snapshot,
         "invoice_issue_day": schedule["invoice_issue_day"], "scheduled_issue_date": schedule["scheduled_issue_date"],
         "room_rent": room_rent, "electricity_amount": electricity_amount,
         "electricity_consumed_kwh": meter["consumed_kwh"] if meter else 0,
@@ -1731,7 +1789,27 @@ async def generate_invoice(data: InvoiceGenerateIn, user: dict = Depends(get_cur
         "status": "draft", "note": data.note, "issued_at": None, "due_date": due_date, "paid_at": None,
         "debt_carried_to_invoice_id": None, "debt_carried_amount": 0.0,
     }
-    await db.invoices.insert_one(doc); return _invoice_response(doc)
+    await db.invoices.insert_one(doc)
+    payment_month_save_warning = None
+    if data.remember_payment_for_month:
+        # Explicitly configured by Owner. Other invoices for this property/month
+        # pick it as the default; previously created invoices keep their snapshot.
+        month_fields = _invoice_payment_fields(pay_info)
+        try:
+            await db.payment_overrides.update_one(
+                {"property_id": prop["id"], "billing_month": data.billing_month},
+                {"$set": {**month_fields, "invoice_profile_id": data.invoice_profile_id or "",
+                          "full_payment_snapshot": True, "updated_at": now_iso()},
+                 "$setOnInsert": {"id": new_id(), "created_at": now_iso()}},
+                upsert=True,
+            )
+        except Exception:
+            logger.exception("Invoice %s created but monthly payment preset could not be saved", doc["id"])
+            payment_month_save_warning = "Hóa đơn đã tạo, nhưng chưa lưu được cấu hình dùng chung cho tháng. Kiểm tra cấu hình tháng trước khi tạo hóa đơn kế tiếp."
+    response = _invoice_response(doc)
+    if payment_month_save_warning:
+        response["payment_month_save_warning"] = payment_month_save_warning
+    return response
 
 @api.put("/invoices/{iid}/status")
 async def update_invoice_status(iid: str, data: InvoiceStatusIn, user: dict = Depends(get_current_user)):
@@ -2152,6 +2230,157 @@ class PaymentOverrideIn(BaseModel):
     payment_notes: Optional[str] = ""
     invoice_title: Optional[str] = ""
 
+# ------------------- Shared invoice / bank templates -------------------
+def _invoice_payment_fields(source: dict) -> dict:
+    return {key: str((source or {}).get(key) or "") for key in INVOICE_PAYMENT_KEYS}
+
+
+def _validate_invoice_qr(value: str) -> None:
+    if not value:
+        return
+    valid = (value.startswith("data:image/png;base64,") or
+             value.startswith("data:image/jpeg;base64,") or
+             value.startswith("data:image/webp;base64,") or
+             value.startswith("https://"))
+    if not valid or len(value) > 2_100_000:
+        raise HTTPException(400, "QR phải là ảnh PNG/JPG/WebP dưới 1,5 MB hoặc liên kết HTTPS")
+    if value.startswith("data:"):
+        try:
+            raw = base64.b64decode(value.partition(",")[2], validate=True)
+            if len(raw) > 1_500_000:
+                raise ValueError("oversized")
+        except Exception as exc:
+            raise HTTPException(400, "Ảnh QR không hợp lệ hoặc vượt 1,5 MB") from exc
+
+
+async def _freeze_invoice_payment_info(info: dict) -> dict:
+    """Store a stable text snapshot, deduplicating uploaded QR images by content."""
+    snapshot = _invoice_payment_fields(info)
+    qr = snapshot.get("payment_qr_image", "")
+    _validate_invoice_qr(qr)
+    if qr.startswith("data:"):
+        digest = hashlib.sha256(qr.encode("utf-8")).hexdigest()
+        await db.invoice_payment_qr_assets.update_one(
+            {"id": digest}, {"$setOnInsert": {"id": digest, "image": qr}}, upsert=True,
+        )
+        snapshot["payment_qr_image"] = ""
+        snapshot["payment_qr_asset_id"] = digest
+    return snapshot
+
+
+async def _inflate_invoice_payment_info(snapshot: dict) -> dict:
+    result = dict(snapshot)
+    asset_id = snapshot.get("payment_qr_asset_id")
+    if asset_id:
+        asset = await db.invoice_payment_qr_assets.find_one({"id": asset_id}, {"_id": 0, "image": 1})
+        result["payment_qr_image"] = (asset or {}).get("image", "")
+    return result
+
+
+async def _resolve_property_invoice_payment(prop: dict, billing_month: str) -> tuple:
+    """Monthly override > global house profile > legacy property fields."""
+    info = _invoice_payment_fields(prop)
+    src, profile_id = "property", ""
+    selected = prop.get("invoice_profile_id")
+    if selected:
+        profile = await db.invoice_profiles.find_one({"id": selected}, {"_id": 0})
+        if profile:
+            info.update(_invoice_payment_fields(profile))
+            src, profile_id = "house_profile", selected
+    ov = await db.payment_overrides.find_one(
+        {"property_id": prop.get("id"), "billing_month": billing_month}, {"_id": 0}
+    ) or {}
+    if ov:
+        if ov.get("full_payment_snapshot"):
+            # Explicit monthly settings may intentionally clear a field.
+            info = _invoice_payment_fields(ov)
+        else:
+            # Legacy monthly overrides only replaced populated fields.
+            for field in INVOICE_PAYMENT_KEYS:
+                if ov.get(field) is not None and ov.get(field) != "":
+                    info[field] = ov[field]
+        src = "monthly"
+        profile_id = ov.get("invoice_profile_id") or profile_id
+    if not info["invoice_title"]:
+        info["invoice_title"] = f"HÓA ĐƠN TIỀN NHÀ {prop.get('address') or prop.get('name') or ''}"
+    if not info["invoice_logo_text"]:
+        info["invoice_logo_text"] = "LUMI STAY"
+    return info, src, profile_id
+
+
+@api.get("/invoice-profiles")
+async def list_invoice_profiles(user: dict = Depends(get_current_user)):
+    """Shared system library, excluding potentially large QR images from list view."""
+    return await db.invoice_profiles.find({}, {"_id": 0, "payment_qr_image": 0}).sort("name", 1).to_list(500)
+
+
+@api.get("/invoice-profiles/defaults")
+async def invoice_profile_defaults(user: dict = Depends(get_current_user)):
+    return await db.properties.find({}, {"_id": 0, "id": 1, "name": 1, "invoice_profile_id": 1}).sort("name", 1).to_list(1000)
+
+
+@api.get("/invoice-profiles/resolved")
+async def resolved_invoice_profile(property_id: str, billing_month: str, user: dict = Depends(get_current_user)):
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", billing_month):
+        raise HTTPException(400, "Tháng không hợp lệ")
+    prop = await db.properties.find_one({"id": property_id}, {"_id": 0})
+    if not prop:
+        raise HTTPException(404, "Không tìm thấy nhà")
+    info, source, profile_id = await _resolve_property_invoice_payment(prop, billing_month)
+    return {"info": info, "source": source, "profile_id": profile_id}
+
+
+@api.get("/invoice-profiles/{profile_id}")
+async def get_invoice_profile(profile_id: str, user: dict = Depends(get_current_user)):
+    item = await db.invoice_profiles.find_one({"id": profile_id}, {"_id": 0})
+    if not item:
+        raise HTTPException(404, "Không tìm thấy mẫu hóa đơn / chuyển khoản")
+    return item
+
+
+@api.post("/invoice-profiles")
+async def create_invoice_profile(data: SharedInvoiceProfileIn, user: dict = Depends(require_owner)):
+    payload = data.model_dump()
+    _validate_invoice_qr(payload["payment_qr_image"])
+    payload.update({"id": new_id(), "created_at": now_iso(), "updated_at": now_iso(), "updated_by": user["id"]})
+    await db.invoice_profiles.insert_one(payload)
+    payload.pop("_id", None)
+    return payload
+
+
+@api.put("/invoice-profiles/{profile_id}")
+async def edit_invoice_profile(profile_id: str, data: SharedInvoiceProfileIn, user: dict = Depends(require_owner)):
+    payload = data.model_dump()
+    _validate_invoice_qr(payload["payment_qr_image"])
+    result = await db.invoice_profiles.update_one({"id": profile_id}, {"$set": {
+        **payload, "updated_at": now_iso(), "updated_by": user["id"]
+    }})
+    if not result.matched_count:
+        raise HTTPException(404, "Không tìm thấy mẫu")
+    return await db.invoice_profiles.find_one({"id": profile_id}, {"_id": 0})
+
+
+@api.delete("/invoice-profiles/{profile_id}")
+async def delete_invoice_profile(profile_id: str, user: dict = Depends(require_owner)):
+    # Monthly and invoice snapshots are independent of shared profiles.
+    deleted = await db.invoice_profiles.delete_one({"id": profile_id})
+    if not deleted.deleted_count:
+        raise HTTPException(404, "Không tìm thấy mẫu")
+    await db.properties.update_many({"invoice_profile_id": profile_id}, {"$set": {"invoice_profile_id": ""}})
+    return {"ok": True}
+
+
+@api.put("/properties/{pid}/invoice-profile-default")
+async def assign_invoice_profile(pid: str, data: AssignInvoiceProfileIn, user: dict = Depends(require_owner)):
+    profile_id = (data.invoice_profile_id or "").strip()
+    if profile_id and not await db.invoice_profiles.find_one({"id": profile_id}, {"_id": 0, "id": 1}):
+        raise HTTPException(404, "Mẫu dùng chung không tồn tại")
+    updated = await db.properties.update_one({"id": pid}, {"$set": {"invoice_profile_id": profile_id}})
+    if not updated.matched_count:
+        raise HTTPException(404, "Không tìm thấy nhà")
+    return {"ok": True, "property_id": pid, "invoice_profile_id": profile_id}
+
+
 # ------------------- Payment overrides (per property per month) -------------------
 @api.get("/properties/{pid}/payment-overrides")
 async def list_overrides(pid: str, user: dict = Depends(get_current_user)):
@@ -2193,6 +2422,12 @@ async def invoice_payment_info(iid: str, user: dict = Depends(get_current_user))
     inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
     if not inv:
         raise HTTPException(404, "Không tìm thấy hoá đơn")
+    if inv.get("payment_info_snapshot"):
+        # Immutable when a shared template, property default or monthly config changes.
+        frozen = await _inflate_invoice_payment_info(inv["payment_info_snapshot"])
+        return {**_invoice_payment_fields(frozen), "has_override": True,
+                "snapshot_source": frozen.get("source", "invoice"),
+                "invoice_profile_id": frozen.get("invoice_profile_id")}
     room = await db.rooms.find_one({"id": inv["room_id"]}, {"_id": 0})
     if not room:
         raise HTTPException(404, "Không tìm thấy phòng")
@@ -3187,7 +3422,7 @@ async def ensure_query_indexes():
     avoidable Atlas round-trips. A small marker lets normal cold starts skip the
     work while a future index-layout change can simply bump INDEX_LAYOUT_VERSION.
     """
-    INDEX_LAYOUT_VERSION = "2026-10-05-contract-alerts-perf-v2"
+    INDEX_LAYOUT_VERSION = "2026-12-01-invoice-profiles-v3"
     marker = await db.meta.find_one(
         {"key": "query_indexes_version"}, {"_id": 0, "value": 1}
     )
@@ -3210,6 +3445,9 @@ async def ensure_query_indexes():
         db.meter_readings.create_index([("id", 1)]),
         db.property_expenses.create_index([("property_id", 1), ("billing_month", -1), ("category", 1)]),
         db.payment_overrides.create_index([("property_id", 1), ("billing_month", -1)]),
+        db.invoice_profiles.create_index([("id", 1)], unique=True),
+        db.invoice_profiles.create_index([("name", 1)]),
+        db.invoice_payment_qr_assets.create_index([("id", 1)], unique=True),
         db.tenants.create_index([("id", 1)]),
         db.tenants.create_index([("room_id", 1), ("status", 1)]),
     )
