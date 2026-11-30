@@ -6,6 +6,12 @@ import { Label } from "../../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../../components/ui/dialog";
 
 export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, setForm, preview, generate }) {
+  const manualExtras = form.manual_extra_items || [{ name: "", amount: form.extra_amount || 0 }];
+  const setManualExtras = (items) => {
+    const next = items.length ? items : [{ name: "", amount: 0 }];
+    setForm({ ...form, manual_extra_items: next,
+      extra_amount: next.reduce((sum, item) => sum + Math.max(0, Number(item.amount) || 0), 0) });
+  };
   const manualDiscounts = form.manual_discount_items || [{ name: "", amount: form.discount_amount || 0 }];
   const setManualDiscounts = (items) => {
     const next = items.length ? items : [{ name: "", amount: 0 }];
@@ -36,7 +42,36 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
             />
             <p className="text-[11px] text-slate-500 mt-1">Mặc định = ngày xuất hoá đơn của phòng + 5 ngày. Bạn có thể đổi riêng cho phòng/kỳ này trước khi tạo và phát hành hoá đơn.</p>
           </div>
-          <div><Label>Phụ phí khác (₫)</Label><Input type="number" min="0" value={form.extra_amount} onChange={(e) => setForm({ ...form, extra_amount: +e.target.value })} /></div>
+          <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/30 p-3" data-testid="manual-extra-inputs">
+            <div className="flex items-center justify-between gap-3">
+              <Label>Thu thêm / Phụ phí bổ sung</Label>
+              <Button type="button" variant="outline" size="sm" onClick={() => setManualExtras([...manualExtras, { name: "", amount: 0 }])}>
+                <Plus className="h-3.5 w-3.5 mr-1" /> Thêm khoản
+              </Button>
+            </div>
+            <p className="text-[11px] text-slate-500">Nhập từng khoản thu thêm với tên cụ thể; các phí theo hợp đồng và khoản thu tự động được liệt kê riêng.</p>
+            {manualExtras.map((item, idx) => (
+              <div className="flex items-end gap-2" key={idx}>
+                <div className="min-w-0 flex-[2]">
+                  <Label className="text-xs">Tên khoản thu thêm</Label>
+                  <Input aria-label={`Tên khoản thu thêm ${idx + 1}`} placeholder="VD: Phí vệ sinh cuối kỳ" maxLength={160}
+                    value={item.name} onChange={(e) => setManualExtras(manualExtras.map((x, i) => i === idx ? { ...x, name: e.target.value } : x))} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <Label className="text-xs">Số tiền (₫)</Label>
+                  <Input aria-label={`Số tiền thu thêm ${idx + 1}`} type="number" min="0" value={item.amount}
+                    onChange={(e) => setManualExtras(manualExtras.map((x, i) => i === idx ? { ...x, amount: Math.max(0, Number(e.target.value) || 0) } : x))} />
+                </div>
+                {manualExtras.length > 1 && (
+                  <Button type="button" variant="ghost" size="sm" aria-label={`Xóa thu thêm ${idx + 1}`}
+                    onClick={() => setManualExtras(manualExtras.filter((_, i) => i !== idx))}>Xóa</Button>
+                )}
+              </div>
+            ))}
+            <div className="flex justify-between text-xs font-semibold text-amber-800">
+              <span>Tổng thu thêm nhập tay</span><span>{fmtVND(form.extra_amount || 0)}</span>
+            </div>
+          </div>
           <div className="space-y-2 rounded-lg border border-rose-100 bg-rose-50/30 p-3" data-testid="manual-discount-inputs">
             <div className="flex items-center justify-between gap-3">
               <Label>Giảm trừ nhập tay</Label>
@@ -97,10 +132,15 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
                       ))}
                     </div>
                   )}
-                  {preview.manual_extra > 0 && <div className="flex justify-between"><span>Phụ phí (nhập tay)</span><b className="font-mono-tabular">+{fmtVND(preview.manual_extra)}</b></div>}
+                  {manualExtras.filter((item) => Number(item.amount) > 0).map((item, idx) => (
+                    <div key={`manual-extra-${idx}`} className="flex justify-between gap-2 text-xs">
+                      <span>Thu thêm: {item.name?.trim() || "(chưa nhập tên)"}</span>
+                      <b className="shrink-0 font-mono-tabular text-amber-700">+{fmtVND(item.amount)}</b>
+                    </div>
+                  ))}
                   {manualDiscounts.filter((item) => Number(item.amount) > 0).map((item, idx) => (
                     <div key={idx} className="flex justify-between gap-2 text-xs">
-                      <span>Giảm trừ nhập tay: {item.name?.trim() || "(chưa nhập tên)"}</span>
+                      <span>Giảm trừ: {item.name?.trim() || "(chưa nhập tên)"}</span>
                       <b className="shrink-0 font-mono-tabular text-rose-600">-{fmtVND(item.amount)}</b>
                     </div>
                   ))}
