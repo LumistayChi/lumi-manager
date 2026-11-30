@@ -1,11 +1,52 @@
-import { ChevronDown, Plus } from "lucide-react";
+import { ChevronDown, Plus, CreditCard } from "lucide-react";
+import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import { api } from "../../lib/api";
+import { InvoicePaymentFields, paymentFieldsFrom } from "./InvoicePaymentFields";
 import { fmtVND } from "../../lib/api";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "../../components/ui/dialog";
 
-export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, setForm, preview, generate }) {
+export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, setForm, preview, generate, profiles = [], isOwner = false }) {
+  const [resolved, setResolved] = useState(null);
+  const [chosen, setChosen] = useState(null);
+  const [editingPayment, setEditingPayment] = useState(false);
+  const [loadingPayment, setLoadingPayment] = useState(false);
+  const room = rooms.find((r) => r.id === form.room_id);
+  const propertyId = room?.property_id;
+  useEffect(() => {
+    if (!open || !propertyId || !form.billing_month) { setResolved(null); setChosen(null); return; }
+    let active = true;
+    setLoadingPayment(true);
+    setResolved(null);
+    setChosen(null);
+    setEditingPayment(false);
+    setForm((old) => ({ ...old, invoice_profile_id: null, payment_info: null, remember_payment_for_month: false }));
+    api.get('/invoice-profiles/resolved', { params: { property_id: propertyId, billing_month: form.billing_month } })
+      .then(({ data }) => { if (active) setResolved(data); })
+      .catch((e) => { if (active) { setResolved(null); toast.error(e.response?.data?.detail || 'Không tải được thông tin chuyển khoản'); } })
+      .finally(() => { if (active) setLoadingPayment(false); });
+    return () => { active = false; };
+    // Reset only when house/month changes, not when editing another field in the form.
+  }, [open, propertyId, form.billing_month, setForm]);
+  const payInfo = form.payment_info || (form.invoice_profile_id ? chosen : resolved?.info);
+  const selectedProfileName = form.invoice_profile_id ? (profiles.find((p) => p.id === form.invoice_profile_id)?.name || 'Mẫu đã chọn') :
+    (resolved?.source === 'monthly' ? 'Cấu hình đã lưu riêng cho nhà trong tháng này' :
+      resolved?.source === 'house_profile' ? 'Mẫu mặc định của nhà' : 'Thông tin lưu tại nhà');
+  const selectInvoiceProfile = async (value) => {
+    setEditingPayment(false);
+    if (!value) { setChosen(null); setForm((old) => ({ ...old, invoice_profile_id: null, payment_info: null })); return; }
+    try {
+      setLoadingPayment(true);
+      const { data } = await api.get(`/invoice-profiles/${value}`);
+      setChosen(paymentFieldsFrom(data));
+      setForm((old) => ({ ...old, invoice_profile_id: value, payment_info: null }));
+    } catch (e) { toast.error(e.response?.data?.detail || 'Không tải được mẫu'); }
+    finally { setLoadingPayment(false); }
+  };
+
   const manualExtras = form.manual_extra_items || [{ name: "", amount: form.extra_amount || 0 }];
   const setManualExtras = (items) => {
     const next = items.length ? items : [{ name: "", amount: 0 }];
@@ -101,6 +142,47 @@ export function InvoiceGenerateDialog({ open, setOpen, rooms, propMap, form, set
             <div className="flex justify-between text-xs font-semibold text-rose-800">
               <span>Tổng giảm trừ nhập tay</span><span>{fmtVND(form.discount_amount || 0)}</span>
             </div>
+          </div>
+          <div className="rounded-xl border border-sky-200 bg-sky-50/30 p-3 space-y-3" data-testid="invoice-payment-profile-picker">
+            <div className="flex gap-2 items-center font-bold text-sm text-sky-900"><CreditCard className="h-4 w-4"/>Thông tin hóa đơn & chuyển khoản</div>
+            <p className="text-xs text-slate-600">Chọn mẫu đã lưu dùng chung. Có thể sửa riêng cho hóa đơn này hoặc lưu làm mặc định cho cả nhà trong tháng.</p>
+            <div>
+              <Label>Mẫu sử dụng cho {propMap[propertyId]?.name || 'nhà đã chọn'}</Label>
+              <select aria-label="Chọn mẫu hóa đơn chuyển khoản" className="w-full h-10 rounded-md border border-slate-200 bg-white px-3 text-sm"
+                value={form.invoice_profile_id || ''} disabled={!propertyId || loadingPayment} onChange={(e) => selectInvoiceProfile(e.target.value)}>
+                <option value="">{resolved?.source === 'monthly' ? 'Dùng cấu hình đã lưu của tháng này' : 'Dùng mặc định của nhà'}</option>
+                {profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+            </div>
+            {propertyId && payInfo && (
+              <div className="rounded-md border border-sky-100 bg-white p-2 text-xs text-slate-600 space-y-1">
+                <div><b>Đang chọn:</b> {selectedProfileName}{form.payment_info ? ' · đã chỉnh riêng' : ''}</div>
+                <div><b>Tiêu đề:</b> {payInfo.invoice_title || 'HÓA ĐƠN TIỀN NHÀ'}</div>
+                <div><b>Chuyển khoản:</b> {payInfo.payment_bank_name || '—'} · {payInfo.payment_account_number || '—'} · {payInfo.payment_account_holder || '—'}</div>
+              </div>
+            )}
+            {propertyId && (
+              <div>
+                <Button type="button" size="sm" variant="outline" disabled={!payInfo || loadingPayment}
+                  onClick={() => {
+                    if (editingPayment) {
+                      setEditingPayment(false);
+                      setForm((old) => ({ ...old, payment_info: null }));
+                    } else { setEditingPayment(true); setForm((old) => ({ ...old, payment_info: paymentFieldsFrom(payInfo) })); }
+                  }}>
+                  {editingPayment ? 'Bỏ chỉnh riêng' : 'Chỉnh thông tin riêng cho hóa đơn'}
+                </Button>
+                {editingPayment && <div className="mt-3 rounded-lg border bg-white p-3"><InvoicePaymentFields
+                  value={form.payment_info || payInfo} onChange={(value) => setForm((old) => ({ ...old, payment_info: value }))} /></div>}
+              </div>
+            )}
+            {isOwner && !!propertyId && (
+              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                <input type="checkbox" className="mt-0.5" checked={!!form.remember_payment_for_month}
+                  onChange={(e) => setForm((old) => ({ ...old, remember_payment_for_month: e.target.checked }))} />
+                <span>Lưu thông tin đã chọn làm mặc định cho <b>toàn nhà {propMap[propertyId]?.name}, tháng {form.billing_month}</b>. Các hóa đơn đã tạo trước đó không thay đổi.</span>
+              </label>
+            )}
           </div>
           <div><Label>Ghi chú</Label><Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></div>
 
